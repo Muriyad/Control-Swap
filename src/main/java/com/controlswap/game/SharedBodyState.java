@@ -52,7 +52,6 @@ public class SharedBodyState {
     public Pose pose = Pose.STANDING;
     public boolean fallFlying = false; // elytra gliding
     public boolean swimming = false;
-    public boolean sprinting = false;
     public boolean sneaking = false;
 
     public ResourceKey<Level> dimension;
@@ -85,7 +84,6 @@ public class SharedBodyState {
         pose = p.getPose();
         fallFlying = p.isFallFlying();
         swimming = p.isSwimming();
-        sprinting = p.isSprinting();
         sneaking = p.isShiftKeyDown();
 
         dimension = p.level().dimension();
@@ -148,8 +146,12 @@ public class SharedBodyState {
         p.setDeltaMovement(velocity);
         p.hurtMarked = true;
 
-        // Carry the movement/pose state so a swap mid-glide/swim/crawl/sprint is seamless.
-        p.setSprinting(sprinting);
+        // Carry the movement/pose state so a swap mid-glide/swim/crawl is seamless. Sprinting is
+        // deliberately NOT carried: it's a client-authoritative input flag, so forcing the server
+        // flag true on a new driver whose client isn't sprinting leaves it stuck on (the client
+        // never sends a "stop", since from its view it never started) — spectators then keep seeing
+        // sprint particles and the body gets the sprint speed boost. The new driver's client asserts
+        // its own sprint state within a tick.
         p.setShiftKeyDown(sneaking);
         p.setSwimming(swimming);
         if (fallFlying) p.startFallFlying(); else p.stopFallFlying();

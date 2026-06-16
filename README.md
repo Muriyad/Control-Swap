@@ -108,22 +108,3 @@ Example — two teams of three:
 /controlswap period 400         # 20-second turns
 /controlswap start
 ```
-
-## How it maps to the requirements
-
-| Requirement              | Where |
-|--------------------------|-------|
-| Teams controlling chars  | `Group` / `GroupManager` (one shared body per group) |
-| Inventory/health/etc.    | `SharedBodyState.captureFrom` / `applyTo` |
-| Death / respawn          | `GroupManager.onPlayerDeath` / `onPlayerRespawn` |
-| Dimension change         | `onPlayerChangeWorld` + `enforce` world-sync |
-| Sleeping / crawling      | `swap` (stopSleeping) + teleport-onto-spot |
-| Per-team blindness       | `Group.spectatorBlindness` → HUD `blind` flag + `FogRendererMixin` |
-| Shared team spawn point  | `ServerPlayerMixin` → `GroupManager.onRespawnConfigSet` / `shareRespawn` |
-| Status-aware HUD         | `sendHud` flags → `SpectatorHudElement` heart/hunger sprites |
-| Now/Next indicator       | `updateBossBar` (audience reconciled to team members only) |
-| Chest-GUI order editor   | `gui/OrderGui` |
-| Per-team timer           | `Group.periodTicks` + `/controlswap period [name] <ticks>` |
-
-Persistence (group definitions) is stored as `controlswap.json` in the world
-folder via `game/ConfigStore`.
