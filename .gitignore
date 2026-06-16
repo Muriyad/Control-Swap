@@ -1,0 +1,38 @@
+# ---- Gradle / build output ----
+.gradle/
+build/
+bin/
+out/
+*.log
+
+# Fabric Loom dev-run directory (created by runClient / runServer)
+run/
+
+# ---- Local toolchain (not committed: machine-specific JDK + Gradle) ----
+# This project pins Java 25 + Gradle 9.5.1 under .tooling/. Each machine provides
+# its own; the Gradle wrapper (gradle/, gradlew) is what's shared instead.
+.tooling/
+
+# ---- IDE: IntelliJ IDEA ----
+.idea/
+*.iml
+*.ipr
+*.iws
+
+# ---- IDE: Eclipse / VSCode Java language server ----
+.classpath
+.project
+.settings/
+.factorypath
+.apt_generated/
+
+# ---- IDE: VSCode ----
+.vscode/
+
+# ---- Claude Code ----
+.claude/
+HANDOFF.md
+
+# ---- OS cruft ----
+.DS_Store
+Thumbs.db

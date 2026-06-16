@@ -1,0 +1,110 @@
+package com.controlswap.game;
+
+import com.controlswap.ControlSwapMod;
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import net.minecraft.ChatFormatting;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.world.level.storage.LevelResource;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.UUID;
+
+/**
+ * Persists group definitions and settings to a JSON file in the world folder.
+ * Live game state (timers, who's driving) is intentionally not persisted —
+ * restarting the server leaves the groups defined but stopped.
+ *
+ * We use a plain JSON file rather than the SavedData API because that API's
+ * serialization shape changes frequently between Minecraft versions. The swap
+ * period and spectator-darkness toggle live here too (26.1 removed the custom
+ * game-rule registration API we would otherwise have used).
+ */
+public class ConfigStore {
+    private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
+
+    public static class GroupData {
+        public String name;
+        public String color;
+        // Per-team overrides. Boxed + nullable so configs written before these existed
+        // fall back to the top-level defaults on load (migration).
+        public Integer periodTicks;
+        public Boolean spectatorBlindness;
+        public List<String> order = new ArrayList<>();
+    }
+
+    public static class SaveData {
+        public int periodTicks = 600;
+        public boolean spectatorBlindness = false;
+        public List<GroupData> groups = new ArrayList<>();
+    }
+
+    /** In-memory result of a load: live Group objects plus settings. */
+    public static class State {
+        public final Map<String, Group> groups = new LinkedHashMap<>();
+        public int periodTicks = 600;
+        public boolean spectatorBlindness = false;
+    }
+
+    private static Path file(MinecraftServer server) {
+        return server.getWorldPath(LevelResource.ROOT).resolve("controlswap.json");
+    }
+
+    public static State load(MinecraftServer server) {
+        State state = new State();
+        Path path = file(server);
+        if (!Files.exists(path)) return state;
+        try {
+            SaveData data = GSON.fromJson(Files.readString(path), SaveData.class);
+            if (data == null) return state;
+            state.periodTicks = data.periodTicks;
+            state.spectatorBlindness = data.spectatorBlindness;
+            if (data.groups != null) {
+                for (GroupData gd : data.groups) {
+                    ChatFormatting c = gd.color == null ? ChatFormatting.WHITE : ChatFormatting.getByName(gd.color);
+                    Group g = new Group(gd.name, c == null ? ChatFormatting.WHITE : c);
+                    // Per-team settings fall back to the top-level defaults for older configs.
+                    g.periodTicks = Math.max(20, gd.periodTicks != null ? gd.periodTicks : data.periodTicks);
+                    g.spectatorBlindness = gd.spectatorBlindness != null ? gd.spectatorBlindness : data.spectatorBlindness;
+                    for (String s : gd.order) {
+                        try {
+                            g.order.add(UUID.fromString(s));
+                        } catch (IllegalArgumentException ignored) {
+                        }
+                    }
+                    state.groups.put(gd.name.toLowerCase(Locale.ROOT), g);
+                }
+            }
+        } catch (Exception e) {
+            ControlSwapMod.LOGGER.error("Failed to load controlswap.json", e);
+        }
+        return state;
+    }
+
+    public static void save(MinecraftServer server, Map<String, Group> groups, int periodTicks, boolean blindness) {
+        SaveData data = new SaveData();
+        data.periodTicks = periodTicks;
+        data.spectatorBlindness = blindness;
+        for (Group g : groups.values()) {
+            GroupData gd = new GroupData();
+            gd.name = g.name;
+            gd.color = g.color == null ? "white" : g.color.getName();
+            gd.periodTicks = g.periodTicks;
+            gd.spectatorBlindness = g.spectatorBlindness;
+            for (UUID u : g.order) gd.order.add(u.toString());
+            data.groups.add(gd);
+        }
+        try {
+            Files.writeString(file(server), GSON.toJson(data));
+        } catch (IOException e) {
+            ControlSwapMod.LOGGER.error("Failed to save controlswap.json", e);
+        }
+    }
+}

@@ -1,0 +1,15 @@
+{
+  "required": true,
+  "package": "com.controlswap.client.mixin",
+  "compatibilityLevel": "JAVA_25",
+  "client": [
+    "BossHealthOverlayMixin",
+    "FogRendererMixin",
+    "GuiContextualBarMixin",
+    "PlayerTabOverlayMixin",
+    "SpectatorGuiMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

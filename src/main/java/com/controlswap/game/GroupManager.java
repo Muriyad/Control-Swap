@@ -1,0 +1,738 @@
+package com.controlswap.game;
+
+import com.controlswap.net.BossFacesPayload;
+import com.controlswap.net.SpectatorHudPayload;
+import com.controlswap.share.EquipMap;
+import com.controlswap.share.SharedInv;
+import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
+import net.minecraft.ChatFormatting;
+import net.minecraft.core.NonNullList;
+import net.minecraft.network.chat.Component;
+import net.minecraft.network.protocol.game.ClientboundPlayerInfoUpdatePacket;
+import net.minecraft.network.protocol.game.ClientboundSetPassengersPacket;
+import net.minecraft.resources.Identifier;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.effect.MobEffectInstance;
+import net.minecraft.world.effect.MobEffects;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntityReference;
+import net.minecraft.world.entity.EquipmentSlot;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.Mob;
+import net.minecraft.world.entity.NeutralMob;
+import net.minecraft.world.entity.OwnableEntity;
+import net.minecraft.world.entity.Relative;
+import net.minecraft.world.entity.TamableAnimal;
+import net.minecraft.world.entity.ai.Brain;
+import net.minecraft.world.entity.ai.memory.MemoryModuleType;
+import net.minecraft.world.entity.animal.equine.AbstractHorse;
+import net.minecraft.world.entity.player.Inventory;
+import net.minecraft.world.entity.projectile.throwableitemprojectile.ThrownEnderpearl;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.GameType;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.scores.PlayerTeam;
+import net.minecraft.world.scores.Team;
+
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.EnumMap;
+import java.util.EnumSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+
+public class GroupManager {
+    private final MinecraftServer server;
+    private final Map<String, Group> groups = new LinkedHashMap<>();
+
+    // Defaults applied to newly-created groups and by the no-team-name command forms.
+    // Each running group uses its OWN Group.periodTicks / Group.spectatorBlindness.
+    private int defaultPeriodTicks = 600;
+    private boolean defaultBlindness = false;
+    private int hudTick = 0; // throttles spectator-HUD packets
+
+    // Guards against re-entrant respawn propagation: setting one member's respawn point
+    // (below) triggers the ServerPlayer mixin again on each teammate. See shareRespawn.
+    private boolean propagatingRespawn = false;
+
+    // Three spaces (~12px) reserved in the boss-bar text before each player name: the client
+    // draws the 8px face at the left and leaves a ~4px gap before the name (BossHealthOverlayMixin).
+    private static final String FACE_SLOT = "   ";
+
+    public GroupManager(MinecraftServer server) {
+        this.server = server;
+    }
+
+    public Collection<Group> groups() {
+        return groups.values();
+    }
+
+    public Group group(String name) {
+        return groups.get(name.toLowerCase(Locale.ROOT));
+    }
+
+    public int defaultPeriodTicks() {
+        return defaultPeriodTicks;
+    }
+
+    /** Set the default and apply it to every group (the no-team-name command form). */
+    public void setPeriodTicks(int ticks) {
+        defaultPeriodTicks = Math.max(20, ticks);
+        for (Group g : groups.values()) g.periodTicks = defaultPeriodTicks;
+        save();
+    }
+
+    /** Set one team's turn length. */
+    public void setPeriodTicks(Group g, int ticks) {
+        g.periodTicks = Math.max(20, ticks);
+        save();
+    }
+
+    public boolean defaultBlindness() {
+        return defaultBlindness;
+    }
+
+    /** Set the default and apply it to every group (the no-team-name command form). */
+    public void setSpectatorBlindness(boolean value) {
+        defaultBlindness = value;
+        for (Group g : groups.values()) g.spectatorBlindness = value;
+        save();
+    }
+
+    /** Set one team's spectator-blindness toggle. */
+    public void setSpectatorBlindness(Group g, boolean value) {
+        g.spectatorBlindness = value;
+        save();
+    }
+
+    // ---------------------------------------------------------------- persistence
+    public void load() {
+        ConfigStore.State state = ConfigStore.load(server);
+        groups.clear();
+        groups.putAll(state.groups);
+        defaultPeriodTicks = state.periodTicks;
+        defaultBlindness = state.spectatorBlindness;
+        for (Group g : groups.values()) ensureScoreboardTeam(g); // (re)create the colored scoreboard teams
+    }
+
+    public void save() {
+        ConfigStore.save(server, groups, defaultPeriodTicks, defaultBlindness);
+    }
+
+    // ----------------------------------------------------------- group management
+    public Group createGroup(String name, ChatFormatting color) {
+        Group g = new Group(name, color);
+        g.periodTicks = defaultPeriodTicks;     // seed per-team settings from the current defaults
+        g.spectatorBlindness = defaultBlindness;
+        groups.put(name.toLowerCase(Locale.ROOT), g);
+        ensureScoreboardTeam(g); // colored scoreboard team backs the nametag/chat coloring
+        save();
+        return g;
+    }
+
+    public boolean deleteGroup(String name) {
+        Group g = groups.remove(name.toLowerCase(Locale.ROOT));
+        if (g == null) return false;
+        stop(g);
+        deleteScoreboardTeam(g);
+        save();
+        return true;
+    }
+
+    public Group groupOf(UUID player) {
+        for (Group g : groups.values()) if (g.order.contains(player)) return g;
+        return null;
+    }
+
+    public void addPlayer(Group g, UUID player) {
+        Group old = groupOf(player);
+        if (old != null) old.order.remove(player);
+        if (!g.order.contains(player)) g.order.add(player);
+        save();
+        // Color the player by their (new) team immediately — nametag/chat via the scoreboard team,
+        // and the tab entry — so team membership is visible as soon as they're added, not just at start.
+        ServerPlayer p = server.getPlayerList().getPlayer(player);
+        addToScoreboardTeam(g, p); // also moves them off any previous team
+        refreshTabFor(p);
+    }
+
+    public void removePlayer(UUID player) {
+        Group g = groupOf(player);
+        if (g != null) {
+            g.order.remove(player);
+            save();
+            ServerPlayer p = server.getPlayerList().getPlayer(player);
+            removeFromScoreboardTeam(p);
+            refreshTabFor(p); // reset name/order to vanilla
+        }
+    }
+
+    /** On (re)connect, re-apply the player's team color + tab entry (scoreboard membership may be stale). */
+    public void onPlayerJoin(ServerPlayer p) {
+        Group g = groupOf(p.getUUID());
+        if (g != null) {
+            addToScoreboardTeam(g, p);
+            refreshTabFor(p);
+        }
+    }
+
+    // -------------------------------------------------------------- game control
+    public void startAll() {
+        for (Group g : groups.values()) start(g);
+    }
+
+    public void stopAll() {
+        for (Group g : new ArrayList<>(groups.values())) stop(g);
+    }
+
+    public void start(Group g) {
+        if (g.order.isEmpty()) return;
+        ServerPlayer driver = firstOnlineFrom(g, 0);
+        if (driver == null) return;
+
+        g.running = true;
+        g.currentIndex = g.order.indexOf(driver.getUUID());
+        seedBody(g, driver);        // the starting body is a copy of the first driver's inventory
+        g.body.captureFrom(driver); // non-inventory body state (health/food/xp/effects/pos/ender chest)
+
+        for (UUID u : g.order) {
+            ServerPlayer p = server.getPlayerList().getPlayer(u);
+            if (p == null) continue;
+            p.setGameMode(p == driver ? GameType.SURVIVAL : GameType.SPECTATOR);
+            shareMember(g, p);      // point everyone at the shared body inventory
+            g.bossBar.addPlayer(p);
+        }
+        g.timer = g.periodTicks;
+        ensureScoreboardTeam(g); // now running: hide the body's nametag from its own spectators
+        shareRespawn(g, driver); // unify the team on the starting driver's respawn point
+        refreshTab(g);           // push team-colored names + team sort order to the tab list
+        lockSpectators(g, driver);
+        claimTeamPets(g, driver); // pool every member's pets under the starting driver
+        broadcast(g, Component.literal("Game started. Driver: " + name(driver)).withStyle(ChatFormatting.GREEN));
+    }
+
+    public void stop(Group g) {
+        g.running = false;
+        UUID driverId = g.currentDriver();
+        for (UUID u : g.order) {
+            ServerPlayer p = server.getPlayerList().getPlayer(u);
+            if (p == null) continue;
+            p.closeContainer(); // return any cursor-held item before we swap storage out
+            SharedInv sh = (SharedInv) p.getInventory();
+            // The current driver walks away with the body; everyone else gets their own
+            // inventory back (the stash captured when the game started).
+            if (u.equals(driverId)) sh.controlswap$keepBody();
+            sh.controlswap$unshare();
+            p.setCamera(p);
+            p.setGameMode(GameType.SURVIVAL);
+            p.containerMenu.broadcastFullState();
+        }
+        // Clear the bar from everyone who can currently see it — including any player who was
+        // removed from the team mid-game (they'd no longer be in g.order above, so iterate the
+        // bar's own player set).
+        for (ServerPlayer viewer : new ArrayList<>(g.bossBar.getPlayers())) g.bossBar.removePlayer(viewer);
+        ensureScoreboardTeam(g); // no longer running: restore vanilla ALWAYS nametag visibility
+        refreshTab(g); // g.running is already false above, so this resets tab names/order to vanilla
+        g.bodyItems = null;
+        g.bodyMap = null;
+        g.bossBar.setVisible(false);
+    }
+
+    // ------------------------------------------------------------------ main tick
+    public void tick() {
+        hudTick++;
+        for (Group g : groups.values()) {
+            if (!g.running) continue;
+
+            ServerPlayer driver = server.getPlayerList().getPlayer(g.currentDriver());
+            if (driver == null) {
+                swap(g); // current driver logged off — hand control to the next online member
+                continue;
+            }
+
+            g.timer--;
+            if (g.timer <= 0) {
+                swap(g);
+                continue;
+            }
+
+            enforce(g, driver);
+            updateBossBar(g, driver);
+        }
+    }
+
+    /**
+     * True when {@code sourceId}'s waypoint should be hidden from {@code receiverId}: they're on the
+     * same <em>running</em> team. The team is one shared, co-located body, so drawing the driver's
+     * locator waypoint on his own teammates' bars is meaningless — but every other team still shows
+     * up (one waypoint per team, since only the driver transmits). Called from
+     * {@code LivingEntityWaypointMixin} on the per-receiver waypoint-connection gate.
+     */
+    public boolean hidesWaypointFrom(UUID sourceId, UUID receiverId) {
+        Group g = groupOf(sourceId);
+        return g != null && g.running && g.order.contains(receiverId);
+    }
+
+    // ----------------------------------------------------------- scoreboard teams
+    // Each group is mirrored onto a vanilla scoreboard team named "cs_<group>" with the team color.
+    // That colors the member's floating nametag + chat name on every client (including vanilla),
+    // and it applies the moment a player joins the group — not just when a game starts.
+    private String scoreboardTeamName(Group g) {
+        return "cs_" + g.name.toLowerCase(Locale.ROOT);
+    }
+
+    private PlayerTeam ensureScoreboardTeam(Group g) {
+        var sb = server.getScoreboard();
+        String tn = scoreboardTeamName(g);
+        PlayerTeam team = sb.getPlayerTeam(tn);
+        if (team == null) team = sb.addPlayerTeam(tn);
+        team.setColor(g.color == null ? ChatFormatting.WHITE : g.color);
+        // Only while a game is running: hide the body's floating nametag from its own team's
+        // spectators (they're locked to the driver's view, so it'd hover in their face), but keep
+        // it visible to rival teams. Off-game it stays ALWAYS so teammates look vanilla to each other.
+        team.setNameTagVisibility(g.running ? Team.Visibility.HIDE_FOR_OWN_TEAM : Team.Visibility.ALWAYS);
+        // Vanilla collision for the body. Spectators are already non-pushable (SPECTATOR), so the
+        // team needs no special rule. NEVER disabled mob collision entirely; PUSH_OTHER_TEAMS was
+        // worse still — pets inherit the owner's team (TamableAnimal.getTeam), and that rule pushes
+        // only allied entities, so the body collided with its own pets but nothing else.
+        team.setCollisionRule(Team.CollisionRule.ALWAYS);
+        return team;
+    }
+
+    private void addToScoreboardTeam(Group g, ServerPlayer p) {
+        if (p != null) server.getScoreboard().addPlayerToTeam(p.getScoreboardName(), ensureScoreboardTeam(g));
+    }
+
+    private void removeFromScoreboardTeam(ServerPlayer p) {
+        if (p != null) server.getScoreboard().removePlayerFromTeam(p.getScoreboardName());
+    }
+
+    private void deleteScoreboardTeam(Group g) {
+        var sb = server.getScoreboard();
+        PlayerTeam team = sb.getPlayerTeam(scoreboardTeamName(g));
+        if (team != null) sb.removePlayerTeam(team);
+    }
+
+    /**
+     * Push the team members' tab-list name + sort order to every client. Their
+     * {@code getTabListDisplayName} / {@code getTabListOrder} (see ServerPlayerMixin) are derived
+     * from team membership, so this resends the right values whenever membership changes.
+     */
+    private void refreshTab(Group g) {
+        List<ServerPlayer> members = new ArrayList<>();
+        for (UUID u : g.order) {
+            ServerPlayer p = server.getPlayerList().getPlayer(u);
+            if (p != null) members.add(p);
+        }
+        if (members.isEmpty()) return;
+        server.getPlayerList().broadcastAll(new ClientboundPlayerInfoUpdatePacket(
+                EnumSet.of(ClientboundPlayerInfoUpdatePacket.Action.UPDATE_DISPLAY_NAME,
+                        ClientboundPlayerInfoUpdatePacket.Action.UPDATE_LIST_ORDER), members));
+    }
+
+    /** Push the tab name + sort order for a single player (used on mid-game roster changes). */
+    private void refreshTabFor(ServerPlayer p) {
+        if (p == null) return;
+        server.getPlayerList().broadcastAll(new ClientboundPlayerInfoUpdatePacket(
+                EnumSet.of(ClientboundPlayerInfoUpdatePacket.Action.UPDATE_DISPLAY_NAME,
+                        ClientboundPlayerInfoUpdatePacket.Action.UPDATE_LIST_ORDER), List.of(p)));
+    }
+
+    /** Keep non-drivers as camera-locked spectators in the driver's dimension. */
+    private void enforce(Group g, ServerPlayer driver) {
+        ServerLevel dw = driver.level();
+        // Re-seat spectators on the driver's vehicle only when it changes (mount/dismount). Doing
+        // it every tick re-clamped the rider rotation on horse-family mounts, jittering the camera.
+        Entity vehicle = driver.getVehicle();
+        int vehicleId = vehicle == null ? -1 : vehicle.getId();
+        boolean vehicleChanged = vehicleId != g.lastVehicleId;
+        g.lastVehicleId = vehicleId;
+        for (UUID u : g.order) {
+            if (u.equals(driver.getUUID())) continue;
+            ServerPlayer p = server.getPlayerList().getPlayer(u);
+            if (p == null) continue;
+
+            if (!p.isSpectator()) p.setGameMode(GameType.SPECTATOR);
+            ensureShared(g, p); // (re)bind newly-joined / respawned spectators to the body
+
+            // Co-locate the spectator's body on the driver so the server streams the chunks
+            // (and the vehicle) around the body to their client. The teleport is invisible —
+            // they view through the camera below.
+            if (p.level() != dw || p.distanceToSqr(driver) > 0.25) {
+                p.teleportTo(dw, driver.getX(), driver.getY(), driver.getZ(),
+                        Set.<Relative>of(), driver.getYRot(), driver.getXRot(), false);
+            }
+            // Spectate the driver themselves, so the view is the pilot's eyes and look
+            // direction. A passenger's position is derived client-side from its vehicle, so we
+            // (a) co-locate above to keep the vehicle streamed, and (b) re-assert the driver's
+            // seat (only when the vehicle changes) so the client positions them on it.
+            if (p.getCamera() != driver) p.setCamera(driver);
+
+            if (vehicle != null && vehicleChanged) {
+                p.connection.send(new ClientboundSetPassengersPacket(vehicle));
+            }
+
+            // Spectator blindness is rendered client-side as a dark fog (a real BLINDNESS
+            // effect doesn't render while the camera is locked to the driver). The `blind`
+            // flag rides along in the HUD payload below.
+
+            // Mirror the driver's status effects onto the spectator so they show up in
+            // the spectator's inventory / effect HUD exactly like vanilla.
+            if (hudTick % 5 == 0) syncEffects(driver, p);
+
+            // Stream the driver's stats to the spectator for the companion HUD (~6.7/s).
+            if (hudTick % 3 == 0) sendHud(g, driver, p);
+        }
+    }
+
+    private void sendHud(Group g, ServerPlayer driver, ServerPlayer spectator) {
+        Inventory inv = driver.getInventory();
+        List<ItemStack> items = new ArrayList<>(inv.getContainerSize());
+        for (int i = 0; i < inv.getContainerSize(); i++) items.add(inv.getItem(i).copy());
+        // Status flags that recolor the vanilla heart/hunger sprites, matching how the
+        // driver's own HUD would look (Gui.HeartType priority: poison > wither > frozen).
+        boolean poison = driver.hasEffect(MobEffects.POISON);
+        boolean wither = driver.hasEffect(MobEffects.WITHER);
+        boolean frozen = driver.isFullyFrozen();
+        boolean hunger = driver.hasEffect(MobEffects.HUNGER);
+        SpectatorHudPayload payload = new SpectatorHudPayload(
+                driver.getHealth(), driver.getMaxHealth(), driver.getAbsorptionAmount(),
+                driver.getArmorValue(), driver.getFoodData().getFoodLevel(),
+                driver.experienceLevel, driver.experienceProgress,
+                driver.getAirSupply(), driver.getMaxAirSupply(), inv.getSelectedSlot(),
+                driver.getOffhandItem().copy(), items, g.spectatorBlindness,
+                poison, wither, frozen, hunger);
+        ServerPlayNetworking.send(spectator, payload);
+    }
+
+    public void swap(Group g) {
+        if (g.order.isEmpty()) {
+            g.running = false;
+            return;
+        }
+
+        ServerPlayer old = server.getPlayerList().getPlayer(g.currentDriver());
+        List<Mob> aggro = null;
+        Entity vehicle = null;
+        if (old != null) {
+            aggro = collectAggro(old); // capture before the gamemode change clears mob targets
+            vehicle = old.getVehicle(); // capture before SPECTATOR auto-dismounts them
+            if (old.isSleeping()) old.stopSleeping(); // don't hand off a sleeping body
+            old.closeContainer(); // return any cursor-held item to the shared inventory
+            g.body.captureFrom(old);   // non-inventory state; the inventory is already shared
+            old.setGameMode(GameType.SPECTATOR); // old keeps viewing the shared body, now read-only
+        }
+        // A driver who logged out while riding left their vehicle behind (PlayerListMixin kept it
+        // alive instead of letting vanilla delete it). Inherit it so the new driver takes the seat.
+        if (vehicle == null) vehicle = g.pendingVehicle;
+        g.pendingVehicle = null;
+
+        ServerPlayer next = firstOnlineFrom(g, g.currentIndex + 1);
+        if (next == null) {
+            broadcast(g, Component.literal("No online players to take control — paused.").withStyle(ChatFormatting.YELLOW));
+            g.timer = g.periodTicks;
+            return;
+        }
+
+        g.currentIndex = g.order.indexOf(next.getUUID());
+        next.setGameMode(GameType.SURVIVAL); // now drives the same shared body inventory
+        ensureShared(g, next);
+        boolean riding = vehicle != null && !vehicle.isRemoved();
+        // When remounting, don't teleport the new driver to the body spot — mounting the
+        // vehicle positions them, and a teleport would yank them off it.
+        g.body.applyTo(next, server, !riding);
+        if (riding) {
+            if (next.isPassenger()) next.stopRiding();
+            next.startRiding(vehicle, true, true); // keep riding the boat/horse/strider/etc.
+        }
+        transferEnderPearls(old, next); // pearls teleport their owner — keep them on the body
+        g.timer = g.periodTicks;
+        lockSpectators(g, next);
+        if (aggro != null) transferAggro(aggro, old, next);
+        claimTeamPets(g, next); // team pets follow the live body across the handoff
+    }
+
+    /**
+     * Mobs near the old driver that are targeting or angry at them. Covers all three places a mob
+     * can hold a grudge: the legacy {@code target} field, {@link NeutralMob} persistent anger
+     * (endermen, wolves, zombified piglins, …) and brain memory (piglins, hoglins, wardens, …),
+     * which is why brain mobs like gold-armour-provoked piglins were previously dropped on a swap.
+     */
+    private List<Mob> collectAggro(ServerPlayer old) {
+        AABB box = old.getBoundingBox().inflate(48.0);
+        return old.level().getEntitiesOfClass(Mob.class, box, m -> angryAt(m, old));
+    }
+
+    private static boolean angryAt(Mob m, ServerPlayer old) {
+        if (m.getTarget() == old) return true;
+        if (m instanceof NeutralMob nm) {
+            EntityReference<LivingEntity> ref = nm.getPersistentAngerTarget();
+            if (ref != null && old.getUUID().equals(ref.getUUID())) return true;
+        }
+        Brain<?> brain = m.getBrain();
+        return brainTargets(brain, MemoryModuleType.ATTACK_TARGET, old)
+                || brainTargets(brain, MemoryModuleType.AVOID_TARGET, old)
+                || (brain.hasMemoryValue(MemoryModuleType.ANGRY_AT)
+                        && old.getUUID().equals(brain.getMemory(MemoryModuleType.ANGRY_AT).get()));
+    }
+
+    // Brain.getMemory throws for a memory type the mob never registered (e.g. ATTACK_TARGET on a
+    // plain zombie), so guard every read with hasMemoryValue, which is safe on unregistered types.
+    private static boolean brainTargets(Brain<?> brain, MemoryModuleType<LivingEntity> mem, Entity old) {
+        return brain.hasMemoryValue(mem) && brain.getMemory(mem).get() == old;
+    }
+
+    /** Move that aggro onto the new driver so mobs keep attacking the shared body. */
+    private void transferAggro(List<Mob> mobs, ServerPlayer old, ServerPlayer next) {
+        for (Mob m : mobs) {
+            boolean targeting = m.getTarget() == old;
+            if (m instanceof NeutralMob nm) {
+                EntityReference<LivingEntity> ref = nm.getPersistentAngerTarget();
+                if (ref != null && old.getUUID().equals(ref.getUUID())) {
+                    nm.setPersistentAngerTarget(EntityReference.of((LivingEntity) next)); // keep remaining anger time
+                    targeting = true;
+                }
+            }
+            if (targeting) m.setTarget(next);
+
+            // Brain mobs (piglins, hoglins, …) keep their grudge in memory, not in the fields above.
+            Brain<?> brain = m.getBrain();
+            redirectBrainTarget(brain, MemoryModuleType.ATTACK_TARGET, old, next);
+            redirectBrainTarget(brain, MemoryModuleType.AVOID_TARGET, old, next);
+            if (brain.hasMemoryValue(MemoryModuleType.ANGRY_AT)
+                    && old.getUUID().equals(brain.getMemory(MemoryModuleType.ANGRY_AT).get())) {
+                brain.setMemory(MemoryModuleType.ANGRY_AT, next.getUUID()); // persistent anger re-acquires next
+            }
+        }
+    }
+
+    private static void redirectBrainTarget(Brain<?> brain, MemoryModuleType<LivingEntity> mem,
+                                            ServerPlayer old, ServerPlayer next) {
+        if (brain.hasMemoryValue(mem) && brain.getMemory(mem).get() == old) brain.setMemory(mem, next);
+    }
+
+    /**
+     * Shared pet ownership: a tamed mob (wolf/cat/parrot or any horse-family mount) owned by any
+     * team member is handed to whoever currently drives, so it keeps following, defending and
+     * obeying the live body across handoffs instead of sticking with the member who tamed it.
+     * Ownership isn't proximity-bound, so this sweeps every loaded entity in every dimension.
+     */
+    private void claimTeamPets(Group g, ServerPlayer driver) {
+        if (driver == null) return;
+        for (ServerLevel level : server.getAllLevels()) {
+            for (Entity e : level.getAllEntities()) {
+                if (!(e instanceof OwnableEntity owned)) continue;
+                EntityReference<LivingEntity> ref = owned.getOwnerReference();
+                if (ref == null) continue;
+                UUID ownerId = ref.getUUID();
+                if (driver.getUUID().equals(ownerId) || !g.order.contains(ownerId)) continue;
+                if (e instanceof TamableAnimal t) t.setOwner(driver);
+                else if (e instanceof AbstractHorse h) h.setOwner(driver);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ shared inventory
+    /** Create the team's shared body storage as a deep copy of a player's inventory. */
+    private void seedBody(Group g, ServerPlayer from) {
+        SharedInv src = (SharedInv) from.getInventory();
+        NonNullList<ItemStack> main = src.controlswap$items();
+        g.bodyItems = NonNullList.withSize(main.size(), ItemStack.EMPTY);
+        for (int i = 0; i < main.size(); i++) g.bodyItems.set(i, main.get(i).copy());
+
+        EnumMap<EquipmentSlot, ItemStack> srcMap = ((EquipMap) (Object) src.controlswap$equipment()).controlswap$map();
+        g.bodyMap = new EnumMap<>(EquipmentSlot.class);
+        for (var e : srcMap.entrySet()) g.bodyMap.put(e.getKey(), e.getValue().copy());
+    }
+
+    /** Point a member's inventory at the team body and push it to their client. */
+    private void shareMember(Group g, ServerPlayer p) {
+        if (g.bodyItems == null || g.bodyMap == null) return;
+        ((SharedInv) p.getInventory()).controlswap$shareWith(g.bodyItems, g.bodyMap);
+        p.containerMenu.broadcastFullState();
+    }
+
+    /** Bind a member to the body only if it isn't already (mid-game joins / respawns). */
+    private void ensureShared(Group g, ServerPlayer p) {
+        if (g.bodyItems == null) return;
+        if (!((SharedInv) p.getInventory()).controlswap$isShared()) shareMember(g, p);
+    }
+
+    /** Mirror the driver's active effects onto a spectator (add / refresh / remove to match). */
+    private void syncEffects(ServerPlayer driver, ServerPlayer spec) {
+        for (MobEffectInstance e : driver.getActiveEffects()) {
+            MobEffectInstance cur = spec.getEffect(e.getEffect());
+            if (cur == null || cur.getAmplifier() != e.getAmplifier() || cur.getDuration() < e.getDuration() - 40) {
+                spec.addEffect(new MobEffectInstance(e));
+            }
+        }
+        for (MobEffectInstance e : new ArrayList<>(spec.getActiveEffects())) {
+            var holder = e.getEffect();
+            if (!driver.hasEffect(holder)) spec.removeEffect(holder);
+        }
+    }
+
+    /** Move in-flight ender pearls from the old driver to the new one (pearls teleport their owner). */
+    private void transferEnderPearls(ServerPlayer old, ServerPlayer next) {
+        if (old == null || old == next) return;
+        for (ThrownEnderpearl pearl : new ArrayList<>(old.getEnderPearls())) {
+            old.deregisterEnderPearl(pearl);
+            pearl.setOwner(next);
+            next.registerEnderPearl(pearl);
+        }
+    }
+
+    private void lockSpectators(Group g, ServerPlayer driver) {
+        for (UUID u : g.order) {
+            if (u.equals(driver.getUUID())) continue;
+            ServerPlayer p = server.getPlayerList().getPlayer(u);
+            if (p == null) continue;
+            if (!p.isSpectator()) p.setGameMode(GameType.SPECTATOR);
+            p.setCamera(driver);
+            if (driver.isPassenger()) {
+                p.connection.send(new ClientboundSetPassengersPacket(driver.getVehicle()));
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------------- events
+    /**
+     * The live driver is being removed from the world (logout). If they were riding, vanilla is
+     * about to save the vehicle onto their player data and delete it from the world ("the boat
+     * disappears"). Dismount them first so vanilla leaves the vehicle in place, and stash it so the
+     * next swap re-seats the incoming driver on it. Called from PlayerListMixin at the HEAD of
+     * {@code PlayerList.remove}, before vanilla's save/remove-mount branch.
+     */
+    public void onDriverDisconnect(ServerPlayer p) {
+        Group g = groupOf(p.getUUID());
+        if (g == null || !g.running) return;
+        if (!p.getUUID().equals(g.currentDriver())) return; // only the live body holds the vehicle
+        Entity vehicle = p.getVehicle();
+        if (vehicle == null || vehicle.isRemoved()) return;
+        p.stopRiding();          // detach so vanilla's "remove player mount" branch is skipped
+        g.pendingVehicle = vehicle; // the next driver inherits it on the swap this triggers next tick
+    }
+
+    public void onPlayerRespawn(ServerPlayer p) {
+        Group g = groupOf(p.getUUID());
+        if (g == null || !g.running) return;
+        if (p.getUUID().equals(g.currentDriver())) {
+            // The respawned driver is the live body again. Respawn rebuilds the player
+            // entity (fresh inventory object), so re-seed the body from whatever vanilla
+            // left them (keepInventory on -> kept items; off -> empty) and re-bind everyone.
+            p.setGameMode(GameType.SURVIVAL);
+            seedBody(g, p);
+            g.body.captureFrom(p);
+            for (UUID u : g.order) {
+                ServerPlayer m = server.getPlayerList().getPlayer(u);
+                if (m != null) shareMember(g, m);
+            }
+            lockSpectators(g, p);
+        } else {
+            p.setGameMode(GameType.SPECTATOR);
+            shareMember(g, p); // fresh post-respawn inventory object -> rebind to the body
+        }
+    }
+
+    // ---------------------------------------------------------------- shared respawn
+    /**
+     * Called from the ServerPlayer mixin whenever a member's respawn point changes (bed,
+     * respawn anchor, /spawnpoint, …). The team shares one body, so it should share one
+     * respawn point: copy the new point onto every teammate.
+     */
+    public void onRespawnConfigSet(ServerPlayer source) {
+        if (propagatingRespawn) return; // we're the ones writing to teammates — don't recurse
+        Group g = groupOf(source.getUUID());
+        if (g == null || !g.running) return;
+        shareRespawn(g, source);
+    }
+
+    /** Copy {@code source}'s respawn config onto every other online member of the group. */
+    private void shareRespawn(Group g, ServerPlayer source) {
+        if (propagatingRespawn) return;
+        propagatingRespawn = true;
+        try {
+            for (UUID u : g.order) {
+                if (u.equals(source.getUUID())) continue;
+                ServerPlayer m = server.getPlayerList().getPlayer(u);
+                if (m != null) m.setRespawnPosition(source.getRespawnConfig(), false);
+            }
+        } finally {
+            propagatingRespawn = false;
+        }
+    }
+
+    // --------------------------------------------------------------------- helpers
+    private ServerPlayer firstOnlineFrom(Group g, int startIndex) {
+        int n = g.order.size();
+        for (int i = 0; i < n; i++) {
+            UUID u = g.order.get(((startIndex % n) + n + i) % n);
+            ServerPlayer p = server.getPlayerList().getPlayer(u);
+            if (p != null) return p;
+        }
+        return null;
+    }
+
+    private void updateBossBar(Group g, ServerPlayer driver) {
+        // Show the player who will ACTUALLY take over next — i.e. the next ONLINE member (skipping
+        // anyone disconnected), matching what swap() picks. Falls back to "—" only when the driver
+        // is the sole online member.
+        ServerPlayer next = firstOnlineFrom(g, g.currentIndex + 1);
+        if (next == driver) next = null;
+        int secs = Math.max(0, g.timer / 20);
+        // FACE_SLOT is two spaces reserved before each name; the client draws the player face
+        // over them (BossHealthOverlayMixin), giving "<face><name>  ->  <face><name>  <time>s".
+        String nextName = next != null ? name(next) : "—";
+        Component t = Component.literal(FACE_SLOT + name(driver)).withStyle(ChatFormatting.GREEN)
+                .append(Component.literal("  ->  ").withStyle(ChatFormatting.GRAY))
+                .append(Component.literal(FACE_SLOT + nextName).withStyle(ChatFormatting.AQUA))
+                .append(Component.literal("  " + secs + "s").withStyle(ChatFormatting.YELLOW));
+        g.bossBar.setName(t);
+        g.bossBar.setVisible(true);
+        // Fill up over the period (empty at the start of a turn, full just before the swap).
+        float frac = g.periodTicks <= 0 ? 0f : (float) (g.periodTicks - g.timer) / g.periodTicks;
+        g.bossBar.setProgress(Math.max(0f, Math.min(1f, frac)));
+
+        // Reconcile the bar's audience to EXACTLY this team's online members, so it is never
+        // shown to other teams or non-participants. Add missing members; drop anyone shown it
+        // who isn't (still) on the team.
+        for (UUID u : g.order) {
+            ServerPlayer pl = server.getPlayerList().getPlayer(u);
+            if (pl != null && !g.bossBar.getPlayers().contains(pl)) g.bossBar.addPlayer(pl);
+        }
+        for (ServerPlayer viewer : new ArrayList<>(g.bossBar.getPlayers())) {
+            if (!g.order.contains(viewer.getUUID())) g.bossBar.removePlayer(viewer);
+        }
+
+        // Tell members which faces to draw on this boss bar (driver + next). Resent twice a
+        // second so newly-joined members and post-swap changes are picked up well within the
+        // client's staleness window.
+        if (hudTick % 10 == 0) sendBossFaces(g, driver, next);
+    }
+
+    private void sendBossFaces(Group g, ServerPlayer driver, ServerPlayer next) {
+        UUID nextId = next != null ? next.getUUID() : driver.getUUID();
+        BossFacesPayload payload = new BossFacesPayload(g.bossBar.getId(), driver.getUUID(), nextId);
+        for (UUID u : g.order) {
+            ServerPlayer p = server.getPlayerList().getPlayer(u);
+            if (p != null) ServerPlayNetworking.send(p, payload);
+        }
+    }
+
+    private void broadcast(Group g, Component msg) {
+        for (UUID u : g.order) {
+            ServerPlayer p = server.getPlayerList().getPlayer(u);
+            if (p != null) p.sendSystemMessage(msg);
+        }
+    }
+
+    private static String name(ServerPlayer p) {
+        return p.getGameProfile().name();
+    }
+}

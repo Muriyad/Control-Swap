@@ -1,0 +1,45 @@
+plugins {
+    // The 26.1+ Loom plugin. Minecraft is no longer obfuscated, so this does NOT
+    // remap Minecraft or mods, and there is no 'mappings' dependency.
+    id 'net.fabricmc.fabric-loom' version "${loom_version}"
+    id 'maven-publish'
+}
+
+version = project.mod_version
+group = project.maven_group
+
+base {
+    archivesName = project.archives_base_name
+}
+
+repositories {
+}
+
+dependencies {
+    minecraft "com.mojang:minecraft:${project.minecraft_version}"
+    // No mappings line and plain implementation (not modImplementation): nothing is remapped.
+    implementation "net.fabricmc:fabric-loader:${project.loader_version}"
+    implementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
+}
+
+processResources {
+    inputs.property "version", project.version
+    filesMatching("fabric.mod.json") {
+        expand "version": project.version
+    }
+}
+
+tasks.withType(JavaCompile).configureEach {
+    it.options.release = 25
+}
+
+java {
+    withSourcesJar()
+    sourceCompatibility = JavaVersion.VERSION_25
+    targetCompatibility = JavaVersion.VERSION_25
+    // Auto-provision (download) a JDK 25 so the build compiles even when the JVM running
+    // Gradle is older. Resolved via the foojay convention plugin (settings.gradle).
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(25)
+    }
+}

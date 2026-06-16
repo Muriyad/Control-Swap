@@ -1,0 +1,199 @@
+package com.controlswap.command;
+
+import com.controlswap.ControlSwapMod;
+import com.controlswap.game.Group;
+import com.controlswap.game.GroupManager;
+import com.controlswap.gui.OrderGui;
+import com.mojang.brigadier.CommandDispatcher;
+import com.mojang.brigadier.arguments.BoolArgumentType;
+import com.mojang.brigadier.arguments.IntegerArgumentType;
+import com.mojang.brigadier.arguments.StringArgumentType;
+import com.mojang.brigadier.context.CommandContext;
+import com.mojang.brigadier.exceptions.CommandSyntaxException;
+import com.mojang.brigadier.suggestion.SuggestionProvider;
+import net.minecraft.ChatFormatting;
+import net.minecraft.commands.CommandSourceStack;
+import net.minecraft.commands.SharedSuggestionProvider;
+import net.minecraft.commands.arguments.EntityArgument;
+import net.minecraft.network.chat.Component;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.permissions.Permissions;
+
+import java.util.Collection;
+
+import static net.minecraft.commands.Commands.argument;
+import static net.minecraft.commands.Commands.literal;
+
+public class Commands {
+
+    /** Tab-completes existing team names. */
+    private static final SuggestionProvider<CommandSourceStack> TEAMS = (c, b) ->
+            SharedSuggestionProvider.suggest(mgr().groups().stream().map(g -> g.name), b);
+
+    /**
+     * Tab-completes the valid team colors. {@code getNames(true, false)} would also offer
+     * "reset" (RESET is neither a color nor a format, so it slips through the filter); we drop
+     * it and offer "pink" instead, which {@link #create} maps to LIGHT_PURPLE.
+     */
+    private static final SuggestionProvider<CommandSourceStack> COLORS = (c, b) ->
+            SharedSuggestionProvider.suggest(
+                    ChatFormatting.getNames(true, false).stream()
+                            .map(n -> n.equals("reset") ? "pink" : n), b);
+
+    public static void register(CommandDispatcher<CommandSourceStack> d) {
+        d.register(literal("controlswap")
+                // COMMANDS_GAMEMASTER == op permission level 2.
+                .requires(s -> s.permissions().hasPermission(Permissions.COMMANDS_GAMEMASTER))
+                .then(literal("create")
+                        .then(argument("team", StringArgumentType.word())
+                                .executes(c -> create(c, "white"))
+                                .then(argument("color", StringArgumentType.word()).suggests(COLORS)
+                                        .executes(c -> create(c, StringArgumentType.getString(c, "color"))))))
+                .then(literal("delete")
+                        .then(argument("team", StringArgumentType.word()).suggests(TEAMS)
+                                .executes(Commands::delete)))
+                .then(literal("addplayer")
+                        .then(argument("team", StringArgumentType.word()).suggests(TEAMS)
+                                .then(argument("players", EntityArgument.players())
+                                        .executes(Commands::addPlayer))))
+                .then(literal("removeplayer")
+                        .then(argument("players", EntityArgument.players())
+                                .executes(Commands::removePlayer)))
+                .then(literal("order")
+                        .then(argument("team", StringArgumentType.word()).suggests(TEAMS)
+                                .executes(Commands::order)))
+                .then(literal("start")
+                        .executes(c -> {
+                            mgr().startAll();
+                            return msg(c, "Started all groups.");
+                        })
+                        .then(argument("team", StringArgumentType.word()).suggests(TEAMS)
+                                .executes(Commands::startOne)))
+                .then(literal("stop")
+                        .executes(c -> {
+                            mgr().stopAll();
+                            return msg(c, "Stopped all groups.");
+                        })
+                        .then(argument("team", StringArgumentType.word()).suggests(TEAMS)
+                                .executes(Commands::stopOne)))
+                .then(literal("period")
+                        // /controlswap period <ticks>  — sets the default + every team.
+                        .then(argument("ticks", IntegerArgumentType.integer(20))
+                                .executes(Commands::periodAll))
+                        // /controlswap period <name> <ticks>  — sets one team.
+                        .then(argument("team", StringArgumentType.word()).suggests(TEAMS)
+                                .then(argument("ticks", IntegerArgumentType.integer(20))
+                                        .executes(Commands::periodOne))))
+                .then(literal("blindness")
+                        // /controlswap blindness <enabled>  — sets the default + every team.
+                        .then(argument("enabled", BoolArgumentType.bool())
+                                .executes(Commands::blindnessAll))
+                        // /controlswap blindness <name> <enabled>  — sets one team.
+                        .then(argument("team", StringArgumentType.word()).suggests(TEAMS)
+                                .then(argument("enabled", BoolArgumentType.bool())
+                                        .executes(Commands::blindnessOne))))
+                .then(literal("status").executes(Commands::status))
+        );
+    }
+
+    private static GroupManager mgr() {
+        return ControlSwapMod.manager();
+    }
+
+    private static int create(CommandContext<CommandSourceStack> c, String color) {
+        String name = StringArgumentType.getString(c, "team");
+        if (mgr().group(name) != null) return msg(c, "Group already exists.");
+        // "pink" is our alias for LIGHT_PURPLE (vanilla has no PINK color name).
+        ChatFormatting f = color.equalsIgnoreCase("pink") ? ChatFormatting.LIGHT_PURPLE : ChatFormatting.getByName(color);
+        mgr().createGroup(name, f == null ? ChatFormatting.WHITE : f);
+        return msg(c, "Created group '" + name + "'.");
+    }
+
+    private static int delete(CommandContext<CommandSourceStack> c) {
+        String name = StringArgumentType.getString(c, "team");
+        return msg(c, mgr().deleteGroup(name) ? "Deleted '" + name + "'." : "No such group.");
+    }
+
+    private static int addPlayer(CommandContext<CommandSourceStack> c) throws CommandSyntaxException {
+        Group g = mgr().group(StringArgumentType.getString(c, "team"));
+        if (g == null) return msg(c, "No such group.");
+        Collection<ServerPlayer> players = EntityArgument.getPlayers(c, "players");
+        for (ServerPlayer p : players) mgr().addPlayer(g, p.getUUID());
+        return msg(c, "Added " + players.size() + " player(s) to '" + g.name + "'.");
+    }
+
+    private static int removePlayer(CommandContext<CommandSourceStack> c) throws CommandSyntaxException {
+        Collection<ServerPlayer> players = EntityArgument.getPlayers(c, "players");
+        for (ServerPlayer p : players) mgr().removePlayer(p.getUUID());
+        return msg(c, "Removed " + players.size() + " player(s).");
+    }
+
+    private static int order(CommandContext<CommandSourceStack> c) throws CommandSyntaxException {
+        Group g = mgr().group(StringArgumentType.getString(c, "team"));
+        if (g == null) return msg(c, "No such group.");
+        ServerPlayer p = c.getSource().getPlayerOrException();
+        OrderGui.open(p, g);
+        return 1;
+    }
+
+    private static int startOne(CommandContext<CommandSourceStack> c) {
+        Group g = mgr().group(StringArgumentType.getString(c, "team"));
+        if (g == null) return msg(c, "No such group.");
+        mgr().start(g);
+        return msg(c, "Started '" + g.name + "'.");
+    }
+
+    private static int stopOne(CommandContext<CommandSourceStack> c) {
+        Group g = mgr().group(StringArgumentType.getString(c, "team"));
+        if (g == null) return msg(c, "No such group.");
+        mgr().stop(g);
+        return msg(c, "Stopped '" + g.name + "'.");
+    }
+
+    private static int periodAll(CommandContext<CommandSourceStack> c) {
+        int ticks = IntegerArgumentType.getInteger(c, "ticks");
+        mgr().setPeriodTicks(ticks);
+        return msg(c, "Swap period for all teams set to " + ticks + " ticks (" + (ticks / 20) + "s).");
+    }
+
+    private static int periodOne(CommandContext<CommandSourceStack> c) {
+        Group g = mgr().group(StringArgumentType.getString(c, "team"));
+        if (g == null) return msg(c, "No such group.");
+        int ticks = IntegerArgumentType.getInteger(c, "ticks");
+        mgr().setPeriodTicks(g, ticks);
+        return msg(c, "Swap period for '" + g.name + "' set to " + ticks + " ticks (" + (ticks / 20) + "s).");
+    }
+
+    private static int blindnessAll(CommandContext<CommandSourceStack> c) {
+        boolean enabled = BoolArgumentType.getBool(c, "enabled");
+        mgr().setSpectatorBlindness(enabled);
+        return msg(c, "Spectator blindness for all teams " + (enabled ? "enabled." : "disabled."));
+    }
+
+    private static int blindnessOne(CommandContext<CommandSourceStack> c) {
+        Group g = mgr().group(StringArgumentType.getString(c, "team"));
+        if (g == null) return msg(c, "No such group.");
+        boolean enabled = BoolArgumentType.getBool(c, "enabled");
+        mgr().setSpectatorBlindness(g, enabled);
+        return msg(c, "Spectator blindness for '" + g.name + "' " + (enabled ? "enabled." : "disabled."));
+    }
+
+    private static int status(CommandContext<CommandSourceStack> c) {
+        StringBuilder sb = new StringBuilder("Control Swap — defaults: period " + (mgr().defaultPeriodTicks() / 20)
+                + "s, blindness " + (mgr().defaultBlindness() ? "on" : "off") + ":");
+        for (Group g : mgr().groups()) {
+            sb.append("\n - ").append(g.name)
+                    .append(" (").append(g.order.size()).append(" players) ")
+                    .append(g.running ? "RUNNING" : "stopped")
+                    .append(" — ").append(g.periodTicks / 20).append("s, blindness ")
+                    .append(g.spectatorBlindness ? "on" : "off");
+        }
+        c.getSource().sendSuccess(() -> Component.literal(sb.toString()), false);
+        return 1;
+    }
+
+    private static int msg(CommandContext<CommandSourceStack> c, String text) {
+        c.getSource().sendSuccess(() -> Component.literal(text).withStyle(ChatFormatting.GRAY), false);
+        return 1;
+    }
+}
