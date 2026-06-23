@@ -1,6 +1,6 @@
 # Control Swap (Fabric mod)
 
-Server-side Fabric mod for **Minecraft 26.1.2**. One shared character per team;
+Server-side Fabric mod for **Minecraft 26.2**. One shared character per team;
 control rotates between team members on a timer. Run two (or more) teams at once
 and you get "2 teams of 3 controlling 2 characters." The non-driving members are
 camera-locked spectators; the live driver is the body, and the body's full state
@@ -26,6 +26,12 @@ Works with **vanilla clients** — only the server needs the mod.
     exact spot, so a low ceiling forces the same crawl.
   - *Disconnects* — if the driver logs off, control passes to the next online
     member; if nobody's online the group pauses.
+  - *AFK members* — bench a player with `/controlswap bench <player> true` so they're
+    removed from the rotation (they stay a spectator); `false` puts them back. Benching
+    the live driver hands control off immediately.
+- **Shared advancements.** The team shares one set of advancements: an advancement the
+  driver earns is mirrored onto the whole team, so it's announced once (with the team
+  name) and the next driver never re-earns it after a swap.
 - **Per-team settings** — each team has its own:
   - *Turn length* (`period`, default 600 ticks = 30s) — set globally or per team.
   - *Spectator blindness* (`blindness`, default off) — a dark fog while spectating,
@@ -43,8 +49,8 @@ Works with **vanilla clients** — only the server needs the mod.
     scoreboard team — works on vanilla clients).
   - *Tab list* — members appear as their own name in their team color, grouped and sorted by
     team (the mod's client makes each team fully contiguous).
-  - During a game, death/advancement messages and chat use the team **name**; join/leave
-    messages always name the actual player.
+  - During a game, death and advancement messages use the team **name**; chat messages and
+    join/leave messages always name the actual player (in the team color).
 - **Locator bar** — a team is one shared, co-located body, so its single waypoint is hidden from
   its *own* members (it'd just sit on top of them), but every *other* team still shows up as one
   waypoint on the bar. Implemented server-side in `LivingEntityWaypointMixin` (drops the
@@ -53,19 +59,22 @@ Works with **vanilla clients** — only the server needs the mod.
   teams are present, and the XP bar takes the slot when there are no other teams or the driver has
   just picked up XP (a brief priority window — `SpectatorHudState` / `GuiContextualBarMixin`).
 - **Chest-GUI rotation editor** — `/controlswap order <team>` opens a server-side
-  chest of player heads; left-click moves a player earlier, right-click later.
+  double chest of player heads; left-click moves a player earlier, right-click later.
+  Online members in the rotation sit in the top section (the only reorderable ones); offline
+  and benched members appear greyed-out in their own labelled sections below, each shown only
+  when it has anyone. A section with more than nine members shows ◀ / ▶ arrows on the row ends
+  to scroll through them.
 
-## Toolchain (Minecraft 26.1)
+## Toolchain (Minecraft 26.2)
 
-26.1 is the first **un-obfuscated** Minecraft release, so the build differs from
-older Fabric mods:
+26.1+ is **un-obfuscated**, so the build differs from older Fabric mods:
 
 - Plugin `net.fabricmc.fabric-loom` `1.16-SNAPSHOT` (the non-remapping Loom).
 - **No `mappings` dependency** — the game already uses official Mojang names.
 - Dependencies use plain `implementation`, not `modImplementation`; the build
   task is `jar`, not `remapJar`.
-- Fabric Loader `0.19.3`, Fabric API `0.151.0+26.1.2`.
-- **Java 25** (26.1.2 requires it) and **Gradle ≥ 9.4**.
+- Fabric Loader `0.19.3`, Fabric API `0.153.0+26.2`.
+- **Java 25** (26.2 requires it) and **Gradle ≥ 9.4**.
 
 ## Build
 
@@ -75,7 +84,7 @@ Needs JDK 25 and Gradle ≥ 9.4. With `JAVA_HOME` pointing at a JDK 25:
 ./gradlew build      # Windows: gradlew.bat build
 ```
 
-The mod jar lands in `build/libs/controlswap-1.0.0.jar`. Drop it (plus Fabric
+The mod jar lands in `build/libs/controlswap-1.1.0.jar`. Drop it (plus Fabric
 API) into your server's `mods/` folder.
 
 ## Usage
@@ -88,6 +97,8 @@ Team names and colors tab-complete (autofill) as you type.
 /controlswap create <team> [color]        # color = a vanilla color name, e.g. red, blue, pink (autofills)
 /controlswap addplayer <team> <players>   # @-selectors or names
 /controlswap removeplayer <players>
+/controlswap bench                        # list who is currently benched
+/controlswap bench <players> <true|false> # bench/un-bench AFK members from the rotation
 /controlswap order <team>                 # open the chest GUI to set rotation order
 /controlswap start [team]                 # start one group, or all
 /controlswap stop  [team]

@@ -20,6 +20,8 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.permissions.Permissions;
 
 import java.util.Collection;
+import java.util.List;
+import java.util.stream.Stream;
 
 import static net.minecraft.commands.Commands.argument;
 import static net.minecraft.commands.Commands.literal;
@@ -31,14 +33,12 @@ public class Commands {
             SharedSuggestionProvider.suggest(mgr().groups().stream().map(g -> g.name), b);
 
     /**
-     * Tab-completes the valid team colors. {@code getNames(true, false)} would also offer
-     * "reset" (RESET is neither a color nor a format, so it slips through the filter); we drop
-     * it and offer "pink" instead, which {@link #create} maps to LIGHT_PURPLE.
+     * Tab-completes the valid team colors: the 16 named colors plus "pink", our friendly alias
+     * for "light_purple" which {@link #create} maps to LIGHT_PURPLE.
      */
     private static final SuggestionProvider<CommandSourceStack> COLORS = (c, b) ->
             SharedSuggestionProvider.suggest(
-                    ChatFormatting.getNames(true, false).stream()
-                            .map(n -> n.equals("reset") ? "pink" : n), b);
+                    Stream.concat(Group.colorNames().stream(), Stream.of("pink")), b);
 
     public static void register(CommandDispatcher<CommandSourceStack> d) {
         d.register(literal("controlswap")
@@ -59,6 +59,13 @@ public class Commands {
                 .then(literal("removeplayer")
                         .then(argument("players", EntityArgument.players())
                                 .executes(Commands::removePlayer)))
+                .then(literal("bench")
+                        // /controlswap bench — list who is currently benched.
+                        .executes(Commands::benchList)
+                        // /controlswap bench <players> <true|false> — bench AFK members from the rotation.
+                        .then(argument("players", EntityArgument.players())
+                                .then(argument("benched", BoolArgumentType.bool())
+                                        .executes(Commands::bench))))
                 .then(literal("order")
                         .then(argument("team", StringArgumentType.word()).suggests(TEAMS)
                                 .executes(Commands::order)))
@@ -104,7 +111,7 @@ public class Commands {
         String name = StringArgumentType.getString(c, "team");
         if (mgr().group(name) != null) return msg(c, "Group already exists.");
         // "pink" is our alias for LIGHT_PURPLE (vanilla has no PINK color name).
-        ChatFormatting f = color.equalsIgnoreCase("pink") ? ChatFormatting.LIGHT_PURPLE : ChatFormatting.getByName(color);
+        ChatFormatting f = color.equalsIgnoreCase("pink") ? ChatFormatting.LIGHT_PURPLE : Group.colorByName(color);
         mgr().createGroup(name, f == null ? ChatFormatting.WHITE : f);
         return msg(c, "Created group '" + name + "'.");
     }
@@ -126,6 +133,30 @@ public class Commands {
         Collection<ServerPlayer> players = EntityArgument.getPlayers(c, "players");
         for (ServerPlayer p : players) mgr().removePlayer(p.getUUID());
         return msg(c, "Removed " + players.size() + " player(s).");
+    }
+
+    private static int bench(CommandContext<CommandSourceStack> c) throws CommandSyntaxException {
+        Collection<ServerPlayer> players = EntityArgument.getPlayers(c, "players");
+        boolean bench = BoolArgumentType.getBool(c, "benched");
+        int n = 0;
+        for (ServerPlayer p : players) if (mgr().setBenched(p, bench)) n++;
+        if (n == 0) return msg(c, "None of those players are on a team.");
+        return msg(c, (bench ? "Benched " : "Un-benched ") + n + " player(s) from the rotation.");
+    }
+
+    private static int benchList(CommandContext<CommandSourceStack> c) {
+        StringBuilder sb = new StringBuilder("Benched players:");
+        boolean any = false;
+        for (Group g : mgr().groups()) {
+            List<String> names = mgr().benchedNames(g);
+            if (names.isEmpty()) continue;
+            any = true;
+            sb.append("\n - ").append(g.name).append(": ").append(String.join(", ", names));
+        }
+        if (!any) sb.append(" none.");
+        final String out = sb.toString();
+        c.getSource().sendSuccess(() -> Component.literal(out).withStyle(ChatFormatting.GRAY), false);
+        return 1;
     }
 
     private static int order(CommandContext<CommandSourceStack> c) throws CommandSyntaxException {
@@ -187,6 +218,8 @@ public class Commands {
                     .append(g.running ? "RUNNING" : "stopped")
                     .append(" — ").append(g.periodTicks / 20).append("s, blindness ")
                     .append(g.spectatorBlindness ? "on" : "off");
+            List<String> benched = mgr().benchedNames(g);
+            if (!benched.isEmpty()) sb.append(", benched: ").append(String.join(", ", benched));
         }
         c.getSource().sendSuccess(() -> Component.literal(sb.toString()), false);
         return 1;

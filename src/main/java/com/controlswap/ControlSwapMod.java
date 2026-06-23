@@ -61,6 +61,6 @@ public class ControlSwapMod implements ModInitializer {
         CommandRegistrationCallback.EVENT.register((dispatcher, registryAccess, environment) ->
                 Commands.register(dispatcher));
 
-        LOGGER.info("Control Swap initialized (Minecraft 26.1.2).");
+        LOGGER.info("Control Swap initialized (Minecraft 26.2).");
     }
 }

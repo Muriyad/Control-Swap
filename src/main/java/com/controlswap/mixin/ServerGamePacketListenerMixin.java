@@ -1,9 +1,12 @@
 package com.controlswap.mixin;
 
 import com.controlswap.ControlSwapMod;
+import com.controlswap.game.ChatNameContext;
 import com.controlswap.game.Group;
 import com.controlswap.game.GroupManager;
+import com.controlswap.gui.OrderGui;
 import net.minecraft.network.chat.Component;
+import net.minecraft.network.chat.PlayerChatMessage;
 import net.minecraft.network.protocol.game.ServerboundTeleportToEntityPacket;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
@@ -45,5 +48,36 @@ public abstract class ServerGamePacketListenerMixin {
                     target = "Lnet/minecraft/server/level/ServerPlayer;getDisplayName()Lnet/minecraft/network/chat/Component;"))
     private Component controlswap$leaveUsesRealName(ServerPlayer p) {
         return p.getName();
+    }
+
+    /**
+     * Player chat binds its sender name from {@code player.getDisplayName()} (via
+     * {@code ChatType.bind(CHAT, player)}), which PlayerMixin rewrites to the team name during a
+     * game. Chat should stay per-player, so we flag the broadcast window and PlayerMixin leaves the
+     * real (team-coloured) player name in place for its duration. Death/advancement messages are
+     * built elsewhere and still read with the team name.
+     */
+    @Inject(method = "broadcastChatMessage", at = @At("HEAD"))
+    private void controlswap$chatUsesRealName(PlayerChatMessage message, CallbackInfo ci) {
+        ChatNameContext.begin();
+    }
+
+    @Inject(method = "broadcastChatMessage", at = @At("RETURN"))
+    private void controlswap$chatNameDone(PlayerChatMessage message, CallbackInfo ci) {
+        ChatNameContext.end();
+    }
+
+    /**
+     * Control Swap spectators are in SPECTATOR mode, but vanilla {@code handleContainerClick} bails
+     * out before {@code clicked()} for any spectator — so they can't use the {@code /controlswap order}
+     * chest GUI. This redirects that single spectator check to report "not a spectator" only while the
+     * open menu is our order GUI, letting their clicks through. Every other container is unaffected.
+     */
+    @Redirect(method = "handleContainerClick",
+            at = @At(value = "INVOKE",
+                    target = "Lnet/minecraft/server/level/ServerPlayer;isSpectator()Z"))
+    private boolean controlswap$allowSpectatorOrderGui(ServerPlayer p) {
+        if (p.containerMenu instanceof OrderGui.OrderMenu) return false;
+        return p.isSpectator();
     }
 }

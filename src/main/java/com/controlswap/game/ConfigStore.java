@@ -38,12 +38,17 @@ public class ConfigStore {
         public Integer periodTicks;
         public Boolean spectatorBlindness;
         public List<String> order = new ArrayList<>();
+        public List<String> benched = new ArrayList<>();
+        // Legacy key (pre-rename). Read for migration only; never written back.
+        public List<String> skipped;
     }
 
     public static class SaveData {
         public int periodTicks = 600;
         public boolean spectatorBlindness = false;
         public List<GroupData> groups = new ArrayList<>();
+        // UUID string → last-seen player name, so offline members still show real names.
+        public Map<String, String> names = new LinkedHashMap<>();
     }
 
     /** In-memory result of a load: live Group objects plus settings. */
@@ -51,6 +56,7 @@ public class ConfigStore {
         public final Map<String, Group> groups = new LinkedHashMap<>();
         public int periodTicks = 600;
         public boolean spectatorBlindness = false;
+        public final Map<UUID, String> names = new LinkedHashMap<>();
     }
 
     private static Path file(MinecraftServer server) {
@@ -68,7 +74,7 @@ public class ConfigStore {
             state.spectatorBlindness = data.spectatorBlindness;
             if (data.groups != null) {
                 for (GroupData gd : data.groups) {
-                    ChatFormatting c = gd.color == null ? ChatFormatting.WHITE : ChatFormatting.getByName(gd.color);
+                    ChatFormatting c = gd.color == null ? ChatFormatting.WHITE : Group.colorByName(gd.color);
                     Group g = new Group(gd.name, c == null ? ChatFormatting.WHITE : c);
                     // Per-team settings fall back to the top-level defaults for older configs.
                     g.periodTicks = Math.max(20, gd.periodTicks != null ? gd.periodTicks : data.periodTicks);
@@ -79,7 +85,25 @@ public class ConfigStore {
                         } catch (IllegalArgumentException ignored) {
                         }
                     }
+                    // Prefer the current "benched" key; fall back to the legacy "skipped" key.
+                    List<String> bench = !gd.benched.isEmpty() ? gd.benched : gd.skipped;
+                    if (bench != null) {
+                        for (String s : bench) {
+                            try {
+                                g.benched.add(UUID.fromString(s));
+                            } catch (IllegalArgumentException ignored) {
+                            }
+                        }
+                    }
                     state.groups.put(gd.name.toLowerCase(Locale.ROOT), g);
+                }
+            }
+            if (data.names != null) {
+                for (Map.Entry<String, String> e : data.names.entrySet()) {
+                    try {
+                        state.names.put(UUID.fromString(e.getKey()), e.getValue());
+                    } catch (IllegalArgumentException ignored) {
+                    }
                 }
             }
         } catch (Exception e) {
@@ -88,18 +112,23 @@ public class ConfigStore {
         return state;
     }
 
-    public static void save(MinecraftServer server, Map<String, Group> groups, int periodTicks, boolean blindness) {
+    public static void save(MinecraftServer server, Map<String, Group> groups, int periodTicks,
+                            boolean blindness, Map<UUID, String> nameCache) {
         SaveData data = new SaveData();
         data.periodTicks = periodTicks;
         data.spectatorBlindness = blindness;
         for (Group g : groups.values()) {
             GroupData gd = new GroupData();
             gd.name = g.name;
-            gd.color = g.color == null ? "white" : g.color.getName();
+            gd.color = Group.colorName(g.color);
             gd.periodTicks = g.periodTicks;
             gd.spectatorBlindness = g.spectatorBlindness;
             for (UUID u : g.order) gd.order.add(u.toString());
+            for (UUID u : g.benched) gd.benched.add(u.toString());
             data.groups.add(gd);
+        }
+        if (nameCache != null) {
+            for (Map.Entry<UUID, String> e : nameCache.entrySet()) data.names.put(e.getKey().toString(), e.getValue());
         }
         try {
             Files.writeString(file(server), GSON.toJson(data));

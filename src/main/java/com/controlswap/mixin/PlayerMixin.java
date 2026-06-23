@@ -1,6 +1,7 @@
 package com.controlswap.mixin;
 
 import com.controlswap.ControlSwapMod;
+import com.controlswap.game.ChatNameContext;
 import com.controlswap.game.Group;
 import com.controlswap.game.GroupManager;
 import net.minecraft.ChatFormatting;
@@ -24,6 +25,9 @@ public abstract class PlayerMixin {
     private void controlswap$teamDisplayName(CallbackInfoReturnable<Component> cir) {
         Player self = (Player) (Object) this;
         if (self.level().isClientSide()) return;
+        // Chat is bound from getDisplayName() too, but chat should stay per-player — leave the real
+        // name during the chat-broadcast window (death/advancement messages still get the team name).
+        if (ChatNameContext.active()) return;
         GroupManager m = ControlSwapMod.manager();
         if (m == null) return;
         Group g = m.groupOf(self.getUUID());

@@ -6,6 +6,7 @@ import com.controlswap.share.EquipMap;
 import com.controlswap.share.SharedInv;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
 import net.minecraft.ChatFormatting;
+import net.minecraft.advancements.AdvancementHolder;
 import net.minecraft.core.NonNullList;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.game.ClientboundPlayerInfoUpdatePacket;
@@ -40,6 +41,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.EnumMap;
 import java.util.EnumSet;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -50,6 +52,10 @@ import java.util.UUID;
 public class GroupManager {
     private final MinecraftServer server;
     private final Map<String, Group> groups = new LinkedHashMap<>();
+
+    // UUID → last-seen player name, so offline members still resolve to a real name in the GUI and
+    // listings (26.2 removed the GameProfileCache accessor we'd otherwise query). Persisted.
+    private final Map<UUID, String> nameCache = new HashMap<>();
 
     // Defaults applied to newly-created groups and by the no-team-name command forms.
     // Each running group uses its OWN Group.periodTicks / Group.spectatorBlindness.
@@ -111,6 +117,23 @@ public class GroupManager {
         save();
     }
 
+    /**
+     * Bench or un-bench a member from the rotation. A benched member stays on the team and stays a
+     * spectator but is never chosen as driver — for AFK players. Returns false if not on any team.
+     * If the live driver is benched mid-game, control is handed off immediately.
+     */
+    public boolean setBenched(ServerPlayer p, boolean bench) {
+        Group g = groupOf(p.getUUID());
+        if (g == null) return false;
+        if (bench) g.benched.add(p.getUUID());
+        else g.benched.remove(p.getUUID());
+        save();
+        if (bench && g.running && p.getUUID().equals(g.currentDriver())) {
+            swap(g); // benched the live body — pass the wheel now instead of waiting for the timer
+        }
+        return true;
+    }
+
     // ---------------------------------------------------------------- persistence
     public void load() {
         ConfigStore.State state = ConfigStore.load(server);
@@ -118,11 +141,13 @@ public class GroupManager {
         groups.putAll(state.groups);
         defaultPeriodTicks = state.periodTicks;
         defaultBlindness = state.spectatorBlindness;
+        nameCache.clear();
+        nameCache.putAll(state.names);
         for (Group g : groups.values()) ensureScoreboardTeam(g); // (re)create the colored scoreboard teams
     }
 
     public void save() {
-        ConfigStore.save(server, groups, defaultPeriodTicks, defaultBlindness);
+        ConfigStore.save(server, groups, defaultPeriodTicks, defaultBlindness, nameCache);
     }
 
     // ----------------------------------------------------------- group management
@@ -158,6 +183,7 @@ public class GroupManager {
         // Color the player by their (new) team immediately — nametag/chat via the scoreboard team,
         // and the tab entry — so team membership is visible as soon as they're added, not just at start.
         ServerPlayer p = server.getPlayerList().getPlayer(player);
+        rememberName(p); // cache the name so they show properly even after logging off
         addToScoreboardTeam(g, p); // also moves them off any previous team
         refreshTabFor(p);
     }
@@ -175,6 +201,7 @@ public class GroupManager {
 
     /** On (re)connect, re-apply the player's team color + tab entry (scoreboard membership may be stale). */
     public void onPlayerJoin(ServerPlayer p) {
+        rememberName(p); // keep the name cache fresh for offline display later
         Group g = groupOf(p.getUUID());
         if (g != null) {
             addToScoreboardTeam(g, p);
@@ -197,6 +224,7 @@ public class GroupManager {
         if (driver == null) return;
 
         g.running = true;
+        g.paused = false;
         g.currentIndex = g.order.indexOf(driver.getUUID());
         seedBody(g, driver);        // the starting body is a copy of the first driver's inventory
         g.body.captureFrom(driver); // non-inventory body state (health/food/xp/effects/pos/ender chest)
@@ -251,8 +279,8 @@ public class GroupManager {
             if (!g.running) continue;
 
             ServerPlayer driver = server.getPlayerList().getPlayer(g.currentDriver());
-            if (driver == null) {
-                swap(g); // current driver logged off — hand control to the next online member
+            if (driver == null || g.benched.contains(g.currentDriver())) {
+                swap(g); // current driver logged off or got benched — hand control to the next member
                 continue;
             }
 
@@ -292,7 +320,7 @@ public class GroupManager {
         String tn = scoreboardTeamName(g);
         PlayerTeam team = sb.getPlayerTeam(tn);
         if (team == null) team = sb.addPlayerTeam(tn);
-        team.setColor(g.color == null ? ChatFormatting.WHITE : g.color);
+        team.setColor(Group.teamColor(g.color == null ? ChatFormatting.WHITE : g.color));
         // Only while a game is running: hide the body's floating nametag from its own team's
         // spectators (they're locked to the driver's view, so it'd hover in their face), but keep
         // it visible to rival teams. Off-game it stays ALWAYS so teammates look vanilla to each other.
@@ -417,6 +445,21 @@ public class GroupManager {
             return;
         }
 
+        // Find who takes over first. If nobody is eligible (everyone offline or benched), pause
+        // WITHOUT touching the current body — leaving the old driver in place rather than dropping
+        // them into a driverless spectator limbo.
+        ServerPlayer next = firstOnlineFrom(g, g.currentIndex + 1);
+        if (next == null) {
+            // No eligible driver. The tick loop retries every tick, so only announce on the edge.
+            if (!g.paused) {
+                broadcast(g, Component.literal("No active players: Controlswap paused.").withStyle(ChatFormatting.YELLOW));
+                g.paused = true;
+            }
+            g.timer = g.periodTicks;
+            return;
+        }
+        g.paused = false; // an eligible driver is taking over — clear the paused edge
+
         ServerPlayer old = server.getPlayerList().getPlayer(g.currentDriver());
         List<Mob> aggro = null;
         Entity vehicle = null;
@@ -432,13 +475,6 @@ public class GroupManager {
         // alive instead of letting vanilla delete it). Inherit it so the new driver takes the seat.
         if (vehicle == null) vehicle = g.pendingVehicle;
         g.pendingVehicle = null;
-
-        ServerPlayer next = firstOnlineFrom(g, g.currentIndex + 1);
-        if (next == null) {
-            broadcast(g, Component.literal("No online players to take control — paused.").withStyle(ChatFormatting.YELLOW));
-            g.timer = g.periodTicks;
-            return;
-        }
 
         g.currentIndex = g.order.indexOf(next.getUUID());
         next.setGameMode(GameType.SURVIVAL); // now drives the same shared body inventory
@@ -619,6 +655,21 @@ public class GroupManager {
         g.pendingVehicle = vehicle; // the next driver inherits it on the swap this triggers next tick
     }
 
+    /**
+     * Mirror a single advancement criterion the driver just earned onto every other online member,
+     * so the whole team shares one advancement progress. This is what keeps an advancement from
+     * firing again (and re-announcing) for the next player after a swap — they already have it.
+     * Called from {@code PlayerAdvancementsMixin} once the driver's own {@code award} succeeds; the
+     * mixin guards these propagated awards so they don't re-announce or recurse.
+     */
+    public void shareAdvancementCriterion(Group g, ServerPlayer earner, AdvancementHolder advancement, String criterion) {
+        for (UUID u : g.order) {
+            if (u.equals(earner.getUUID())) continue;
+            ServerPlayer m = server.getPlayerList().getPlayer(u);
+            if (m != null) m.getAdvancements().award(advancement, criterion);
+        }
+    }
+
     public void onPlayerRespawn(ServerPlayer p) {
         Group g = groupOf(p.getUUID());
         if (g == null || !g.running) return;
@@ -673,6 +724,7 @@ public class GroupManager {
         int n = g.order.size();
         for (int i = 0; i < n; i++) {
             UUID u = g.order.get(((startIndex % n) + n + i) % n);
+            if (g.benched.contains(u)) continue; // benched member — never takes the wheel
             ServerPlayer p = server.getPlayerList().getPlayer(u);
             if (p != null) return p;
         }
@@ -734,5 +786,37 @@ public class GroupManager {
 
     private static String name(ServerPlayer p) {
         return p.getGameProfile().name();
+    }
+
+    /**
+     * Best-effort display name for a member UUID. Prefers the live online name (and refreshes the
+     * cache), then the cached name remembered from when they were last seen, then a short UUID.
+     * The cache is what lets offline members still show their real names in the GUI and listings.
+     */
+    public String nameOf(UUID u) {
+        ServerPlayer p = server.getPlayerList().getPlayer(u);
+        if (p != null) {
+            String n = p.getGameProfile().name();
+            nameCache.put(u, n);
+            return n;
+        }
+        return nameCache.getOrDefault(u, u.toString().substring(0, 8));
+    }
+
+    /** Remember a player's name so it's available after they go offline. */
+    public void rememberName(ServerPlayer p) {
+        if (p != null) nameCache.put(p.getUUID(), p.getGameProfile().name());
+    }
+
+    /** The persisted UUID→name cache (for ConfigStore). */
+    public Map<UUID, String> nameCache() {
+        return nameCache;
+    }
+
+    /** Benched members of a group, in rotation order, resolved to names. */
+    public List<String> benchedNames(Group g) {
+        List<String> names = new ArrayList<>();
+        for (UUID u : g.order) if (g.benched.contains(u)) names.add(nameOf(u));
+        return names;
     }
 }

@@ -51,8 +51,9 @@ public abstract class ServerPlayerMixin {
         Group g = memberGroup();
         if (g != null) {
             // Color id 0..15 -> 1..16, so participants sort by team color and never collide with
-            // non-participants (whose default order stays 0).
-            int id = g.color == null ? 0 : g.color.getId();
+            // non-participants (whose default order stays 0). ChatFormatting's color constants are
+            // declared BLACK..WHITE, so ordinal() gives the same 0..15 the removed getId() did.
+            int id = g.color == null ? 0 : g.color.ordinal();
             cir.setReturnValue(id + 1);
         }
     }

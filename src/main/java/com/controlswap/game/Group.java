@@ -8,10 +8,15 @@ import net.minecraft.world.BossEvent;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.scores.TeamColor;
 
 import java.util.ArrayList;
 import java.util.EnumMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 
 /** One team controlling one shared character. */
@@ -19,9 +24,13 @@ public class Group {
     public final String name;
     public ChatFormatting color;
     public final List<UUID> order = new ArrayList<>(); // rotation order; also the membership list
+    // Members benched from the rotation (e.g. AFK): still on the team and still spectators, but
+    // never picked as driver. Toggled with /controlswap bench <player> <true|false>. Persisted.
+    public final Set<UUID> benched = new HashSet<>();
     public int currentIndex = 0;                        // index in 'order' of the current driver
     public int timer = 0;                               // ticks remaining until the next swap
     public boolean running = false;
+    public transient boolean paused = false;            // running but no eligible driver (edge-tracked, runtime only)
 
     // Per-team settings (seeded from the manager defaults when the group is created).
     public int periodTicks = 600;                       // this team's turn length
@@ -60,6 +69,34 @@ public class Group {
     public UUID nextDriver() {
         if (order.isEmpty()) return null;
         return order.get((currentIndex + 1) % order.size());
+    }
+
+    // ---- Color bridges (26.2 split ChatFormatting's metadata out into world.scores.TeamColor) ----
+    // The mod keeps team colors as ChatFormatting because text styling still takes it
+    // (Component.withStyle(ChatFormatting)), but scoreboard teams now want an Optional<TeamColor>
+    // and ChatFormatting lost its name/id/lookup accessors. These four helpers bridge the gap.
+
+    /** Lowercase names of the 16 selectable team colors, for command autocomplete + parsing. */
+    public static List<String> colorNames() {
+        return TeamColor.VALUES.stream().map(TeamColor::getSerializedName).toList();
+    }
+
+    /** A color name ("white", "light_purple", …) to its ChatFormatting, or null if not a color. */
+    public static ChatFormatting colorByName(String name) {
+        if (name == null) return null;
+        TeamColor tc = TeamColor.byName(name.toLowerCase(Locale.ROOT));
+        return tc == null ? null : ChatFormatting.valueOf(tc.getSerializedName().toUpperCase(Locale.ROOT));
+    }
+
+    /** A ChatFormatting color to its lowercase name (for config persistence); null -> "white". */
+    public static String colorName(ChatFormatting f) {
+        return (f == null ? ChatFormatting.WHITE : f).name().toLowerCase(Locale.ROOT);
+    }
+
+    /** A ChatFormatting color to the scoreboard team's Optional<TeamColor> (empty if unmappable). */
+    public static Optional<TeamColor> teamColor(ChatFormatting f) {
+        if (f == null) return Optional.empty();
+        return Optional.ofNullable(TeamColor.byName(f.name().toLowerCase(Locale.ROOT)));
     }
 
     public static BossEvent.BossBarColor toBarColor(ChatFormatting f) {
