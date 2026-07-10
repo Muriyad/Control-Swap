@@ -6,6 +6,7 @@
     "BossHealthOverlayMixin",
     "FogRendererMixin",
     "GuiContextualBarMixin",
+    "HudSurvivalUnlockMixin",
     "PlayerTabOverlayMixin",
     "SpectatorGuiMixin"
   ],

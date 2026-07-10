@@ -464,6 +464,7 @@ public class GroupManager {
         SpectatorHudPayload payload = new SpectatorHudPayload(
                 driver.getHealth(), driver.getMaxHealth(), driver.getAbsorptionAmount(),
                 driver.getArmorValue(), driver.getFoodData().getFoodLevel(),
+                driver.getFoodData().getSaturationLevel(),
                 driver.experienceLevel, driver.experienceProgress,
                 driver.getAirSupply(), driver.getMaxAirSupply(), inv.getSelectedSlot(),
                 driver.getOffhandItem().copy(), items, g.spectatorBlindness,

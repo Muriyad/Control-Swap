@@ -60,6 +60,10 @@ public class SpectatorHudElement implements HudElement {
 
     @Override
     public void extractRenderState(GuiGraphicsExtractor g, DeltaTracker delta) {
+        // Overhaul path: when the real vanilla HUD is unlocked for spectators, it draws everything
+        // (reading the driver via getCameraPlayer), so this reconstruction stays fully off to avoid
+        // double-drawing. Flip SpectatorHudState.NATIVE_HUD to fall back here for A/B comparison.
+        if (SpectatorHudState.NATIVE_HUD) return;
         SpectatorHudPayload p = SpectatorHudState.current();
         if (p == null) return;
         Minecraft mc = Minecraft.getInstance();

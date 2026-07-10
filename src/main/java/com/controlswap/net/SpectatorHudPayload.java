@@ -17,7 +17,7 @@ import java.util.List;
  */
 public record SpectatorHudPayload(
         float health, float maxHealth, float absorption,
-        int armor, int food, int xpLevel, float xpProgress,
+        int armor, int food, float saturation, int xpLevel, float xpProgress,
         int air, int maxAir, int selectedSlot,
         ItemStack offhand, List<ItemStack> items,
         boolean blind,
@@ -38,6 +38,7 @@ public record SpectatorHudPayload(
         buf.writeFloat(p.absorption);
         buf.writeVarInt(p.armor);
         buf.writeVarInt(p.food);
+        buf.writeFloat(p.saturation);
         buf.writeVarInt(p.xpLevel);
         buf.writeFloat(p.xpProgress);
         buf.writeVarInt(p.air);
@@ -59,6 +60,7 @@ public record SpectatorHudPayload(
         float absorption = buf.readFloat();
         int armor = buf.readVarInt();
         int food = buf.readVarInt();
+        float saturation = buf.readFloat();
         int xpLevel = buf.readVarInt();
         float xpProgress = buf.readFloat();
         int air = buf.readVarInt();
@@ -73,7 +75,7 @@ public record SpectatorHudPayload(
         boolean wither = buf.readBoolean();
         boolean frozen = buf.readBoolean();
         boolean hunger = buf.readBoolean();
-        return new SpectatorHudPayload(health, maxHealth, absorption, armor, food, xpLevel, xpProgress,
+        return new SpectatorHudPayload(health, maxHealth, absorption, armor, food, saturation, xpLevel, xpProgress,
                 air, maxAir, selectedSlot, offhand, items, blind, poison, wither, frozen, hunger);
     }
 

@@ -16,7 +16,21 @@ public final class SpectatorHudState {
     private static final long XP_WINDOW_MS = 5000;
     private static volatile long xpChangedMs = Long.MIN_VALUE;
 
+    // Prototype toggle for the HUD overhaul. When true, a Control Swap spectator gets the REAL
+    // vanilla HUD: HudSurvivalUnlockMixin flips the render-time gamemode checks so vanilla draws the
+    // survival hotbar/health/food/armor/air branch, which already reads getCameraPlayer() — the
+    // driver — so every bar shows the driver's live values, and third-party HUD mods (AppleSkin, …)
+    // that hook the same vanilla methods come along for free. When false, we fall back to the old
+    // reconstructed SpectatorHudElement. Kept as a hard switch so the two can be A/B compared and the
+    // overhaul rolled back instantly during the prototype.
+    public static final boolean NATIVE_HUD = true;
+
     private SpectatorHudState() {
+    }
+
+    /** True while we should be driving the real vanilla HUD for this spectator (overhaul path). */
+    public static boolean renderNativeHud() {
+        return NATIVE_HUD && spectating();
     }
 
     public static void update(SpectatorHudPayload p) {
