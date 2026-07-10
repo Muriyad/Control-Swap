@@ -10,6 +10,7 @@ import net.minecraft.advancements.AdvancementHolder;
 import net.minecraft.core.NonNullList;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.game.ClientboundPlayerInfoUpdatePacket;
+import net.minecraft.network.protocol.game.ClientboundSetCameraPacket;
 import net.minecraft.network.protocol.game.ClientboundSetPassengersPacket;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.MinecraftServer;
@@ -70,6 +71,11 @@ public class GroupManager {
     // Three spaces (~12px) reserved in the boss-bar text before each player name: the client
     // draws the 8px face at the left and leaves a ~4px gap before the name (BossHealthOverlayMixin).
     private static final String FACE_SLOT = "   ";
+
+    // Ticks to keep re-seating a spectator on the driver's vehicle after a transition (dimension
+    // change / reconnect / respawn). Long enough (5s) to outlast destination chunk generation (e.g.
+    // a first nether-portal trip), after which the client has the vehicle and the re-seat sticks.
+    private static final int RESEAT_TICKS = 100;
 
     public GroupManager(MinecraftServer server) {
         this.server = server;
@@ -206,6 +212,12 @@ public class GroupManager {
         if (g != null) {
             addToScoreboardTeam(g, p);
             refreshTabFor(p);
+            // A reconnecting non-driver returns as a fresh client; if the driver is riding, re-seat
+            // them on it for a window so the body shows up mounted once it streams in (enforce). The
+            // camera itself re-attaches via the per-tick re-assert in enforce.
+            if (g.running && !p.getUUID().equals(g.currentDriver())) {
+                g.reseatTicks.put(p.getUUID(), RESEAT_TICKS);
+            }
         }
     }
 
@@ -391,19 +403,39 @@ public class GroupManager {
 
             // Co-locate the spectator's body on the driver so the server streams the chunks
             // (and the vehicle) around the body to their client. The teleport is invisible —
-            // they view through the camera below.
-            if (p.level() != dw || p.distanceToSqr(driver) > 0.25) {
+            // they view through the camera below. A cross-dimension move rebuilds the client world
+            // (resetting its camera to itself and dropping the not-yet-loaded vehicle), so open a
+            // re-seat window to re-assert the driver's seat once the destination streams in.
+            boolean crossedDim = p.level() != dw;
+            if (crossedDim || p.distanceToSqr(driver) > 0.25) {
                 p.teleportTo(dw, driver.getX(), driver.getY(), driver.getZ(),
                         Set.<Relative>of(), driver.getYRot(), driver.getXRot(), false);
             }
-            // Spectate the driver themselves, so the view is the pilot's eyes and look
-            // direction. A passenger's position is derived client-side from its vehicle, so we
-            // (a) co-locate above to keep the vehicle streamed, and (b) re-assert the driver's
-            // seat (only when the vehicle changes) so the client positions them on it.
-            if (p.getCamera() != driver) p.setCamera(driver);
+            if (crossedDim && vehicle != null) g.reseatTicks.put(u, RESEAT_TICKS);
 
-            if (vehicle != null && vehicleChanged) {
+            // Spectate the driver themselves, so the view is the pilot's eyes and look direction.
+            // Keep the server-side camera reference correct...
+            if (p.getCamera() != driver) p.setCamera(driver);
+            // ...but vanilla's setCamera only sends a packet when that reference *changes*. After a
+            // respawn / dimension change / reconnect the client resets its own camera to itself while
+            // the server still points at the driver, so that guarded send never fires and the view
+            // stays detached (until a sneak or the next swap forces a fresh packet). Re-assert the
+            // camera every tick instead: it's free and jitter-free (Camera.setEntity just stores the
+            // entity), and the client applies it the moment the driver entity finishes loading.
+            p.connection.send(new ClientboundSetCameraPacket(driver));
+
+            // A passenger's position is derived client-side from its vehicle, so the body only shows
+            // up where the driver is if the client knows the driver is seated. Normal mount/dismount
+            // is a one-shot send (re-sending every tick re-clamps horse-rider rotation -> jitter).
+            // During a transition window we re-send every tick so the seat re-establishes once the
+            // (possibly brand-new, post-portal) vehicle has streamed in on the client.
+            Integer reseat = g.reseatTicks.get(u);
+            if (vehicle != null && (vehicleChanged || reseat != null)) {
                 p.connection.send(new ClientboundSetPassengersPacket(vehicle));
+            }
+            if (reseat != null) {
+                if (reseat <= 1) g.reseatTicks.remove(u);
+                else g.reseatTicks.put(u, reseat - 1);
             }
 
             // Spectator blindness is rendered client-side as a dark fog (a real BLINDNESS
@@ -688,6 +720,9 @@ public class GroupManager {
         } else {
             p.setGameMode(GameType.SPECTATOR);
             shareMember(g, p); // fresh post-respawn inventory object -> rebind to the body
+            // Respawn rebuilds the client (camera reset to self); the per-tick camera re-assert in
+            // enforce snaps the view back, and this window re-seats them if the driver is riding.
+            g.reseatTicks.put(p.getUUID(), RESEAT_TICKS);
         }
     }
 

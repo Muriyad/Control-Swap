@@ -1,4 +1,4 @@
-# ---- Gradle / build output ----
+'# ---- Gradle / build output ----
 .gradle/
 build/
 bin/

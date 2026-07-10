@@ -12,9 +12,11 @@ import net.minecraft.world.scores.TeamColor;
 
 import java.util.ArrayList;
 import java.util.EnumMap;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -53,6 +55,14 @@ public class Group {
     // before vanilla would delete it with the player. The next swap re-seats the new driver on it
     // so the body keeps the boat/horse instead of it vanishing. Cleared once consumed. Runtime only.
     public transient Entity pendingVehicle = null;
+
+    // Spectator UUID → ticks remaining to keep re-seating them on the driver's vehicle. After a
+    // dimension change / reconnect / respawn the spectator's client rebuilds its world (camera reset
+    // to self) and hasn't loaded the driver's vehicle yet, so a single ClientboundSetPassengersPacket
+    // is dropped and the body shows up un-mounted at a stale position. We re-send it each tick of this
+    // window so the body re-seats once the (new) vehicle streams in. Gated to transitions so normal
+    // mounts keep the one-shot send that avoids horse-rotation jitter. Runtime only.
+    public final transient Map<UUID, Integer> reseatTicks = new HashMap<>();
 
     public Group(String name, ChatFormatting color) {
         this.name = name;
