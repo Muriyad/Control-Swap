@@ -84,7 +84,7 @@ Needs JDK 25 and Gradle ≥ 9.4. With `JAVA_HOME` pointing at a JDK 25:
 ./gradlew build      # Windows: gradlew.bat build
 ```
 
-The mod jar lands in `build/libs/controlswap-1.1.0.jar`. Drop it (plus Fabric
+The mod jar lands in `build/libs/`. Drop it (plus Fabric
 API) into your server's `mods/` folder.
 
 ## Usage
