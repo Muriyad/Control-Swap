@@ -11,6 +11,7 @@
     "LivingEntityUseAccessor",
     "MouseHandlerMixin",
     "PlayerTabOverlayMixin",
+    "ScreenEffectRendererMixin",
     "SpectatorGuiMixin"
   ],
   "injectors": {

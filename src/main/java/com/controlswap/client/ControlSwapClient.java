@@ -10,12 +10,15 @@ import net.fabricmc.api.Environment;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
 import net.minecraft.client.player.LocalPlayer;
+import net.minecraft.core.BlockPos;
+import net.minecraft.tags.BlockTags;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.ai.attributes.AttributeInstance;
 import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.food.FoodData;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.phys.AABB;
 import net.minecraft.util.Mth;
 
 @Environment(EnvType.CLIENT)
@@ -100,6 +103,19 @@ public class ControlSwapClient implements ClientModInitializer {
         // ticksFrozen — spectators never freeze, so mirror the driver's (synced entity data).
         if (driver != null) lp.setTicksFrozen(driver.getTicksFrozen());
 
+        // Fire screen overlay: ScreenEffectRenderer checks the LOCAL player's isOnFire(). The
+        // driver's own screen lights up the instant they touch a fire block because their client
+        // predicts it (BaseFireBlock.fireIgnite runs client-side on contact and ignites straight
+        // away — the server's ~20-tick negative grace before the synced burn flag flips is
+        // server-only). A spectator's local player runs no block effects at all (spectators are
+        // noPhysics), so replicate both triggers: geometric fire/lava contact on the driver for
+        // the instant onset, plus the synced burn flag for every other ignition source (fire
+        // aspect, flint-and-steel, lingering burn). Re-armed each tick, cleared when both end.
+        if (driver != null) {
+            boolean lit = driver.isOnFire() || touchingFireOrLava(driver);
+            lp.setRemainingFireTicks(lit ? 2 : 0);
+        }
+
         FoodData fd = lp.getFoodData();
         fd.setFoodLevel(p.food());
         fd.setSaturation(p.saturation());
@@ -169,5 +185,13 @@ public class ControlSwapClient implements ClientModInitializer {
             lp.oAttackAnim = driver.oAttackAnim;
             lp.attackAnim = driver.attackAnim;
         }
+    }
+
+    /** The same contact test the driver's client predicts its fire overlay from. */
+    private static boolean touchingFireOrLava(Player driver) {
+        if (driver.isInLava()) return true;
+        AABB box = driver.getBoundingBox().deflate(1.0E-4);
+        return BlockPos.betweenClosedStream(box)
+                .anyMatch(pos -> driver.level().getBlockState(pos).is(BlockTags.FIRE));
     }
 }
