@@ -40,8 +40,13 @@ Works with **vanilla clients** — only the server needs the mod.
   point: whenever a member sets a spawn (bed, respawn anchor, `/spawnpoint`) it's
   copied to the whole team, so the body always respawns in the same place no matter
   who was driving when it died.
-- **Status-aware HUD** — the spectator HUD recolors the driver's hearts for poison,
-  wither and freezing, and the hunger bar for the Hunger effect, just like vanilla.
+- **Real driver HUD for spectators** — instead of a reconstructed overlay, spectators see the
+  *actual* vanilla HUD driving the driver's body: hotbar, hearts (recolored for poison/wither/
+  freezing), hunger (rotten sprites under the Hunger effect), armor, air, the crosshair, and the
+  first-person hand + held item swinging in step. It works by unlocking the survival HUD render
+  path for the spectator and mirroring the driver's live state onto the local player, so third-party
+  HUD mods that read the local player (e.g. **AppleSkin**) render for spectators too. Requires the
+  mod on the client (vanilla clients still play normally, just without the enhanced spectator HUD).
 - **Now/Next indicator** — a per-team boss bar (`current ▶ next ⏱ 12s`, draining
   progress) shown **only to that team's members**.
 - **Team color-coding (applied as soon as a player joins a team):**
@@ -54,10 +59,8 @@ Works with **vanilla clients** — only the server needs the mod.
 - **Locator bar** — a team is one shared, co-located body, so its single waypoint is hidden from
   its *own* members (it'd just sit on top of them), but every *other* team still shows up as one
   waypoint on the bar. Implemented server-side in `LivingEntityWaypointMixin` (drops the
-  waypoint connection between same-team members). For spectators, the locator bar and the driver's
-  XP bar share the vanilla contextual-bar slot just like vanilla: the locator bar shows when other
-  teams are present, and the XP bar takes the slot when there are no other teams or the driver has
-  just picked up XP (a brief priority window — `SpectatorHudState` / `GuiContextualBarMixin`).
+  waypoint connection between same-team members). Spectators get the vanilla locator bar for the
+  other teams unchanged.
 - **Chest-GUI rotation editor** — `/controlswap order <team>` opens a server-side
   double chest of player heads; left-click moves a player earlier, right-click later.
   Online members in the rotation sit in the top section (the only reorderable ones); offline

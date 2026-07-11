@@ -46,6 +46,7 @@ public class SharedBodyState {
 
     public int air = 300;
     public int fireTicks = 0;
+    public int ticksFrozen = 0; // powder-snow freeze progress, so a swap doesn't reset the timer
     public float fallDistance = 0f;
 
     // Movement / pose state so a swap mid-action looks continuous.
@@ -79,6 +80,7 @@ public class SharedBodyState {
 
         air = p.getAirSupply();
         fireTicks = p.getRemainingFireTicks();
+        ticksFrozen = p.getTicksFrozen();
         fallDistance = (float) p.fallDistance;
 
         pose = p.getPose();
@@ -141,6 +143,7 @@ public class SharedBodyState {
 
         p.setAirSupply(air);
         p.setRemainingFireTicks(fireTicks);
+        p.setTicksFrozen(ticksFrozen);
         p.fallDistance = fallDistance;
 
         p.setDeltaMovement(velocity);

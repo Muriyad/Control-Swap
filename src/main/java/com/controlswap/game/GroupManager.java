@@ -446,29 +446,32 @@ public class GroupManager {
             // the spectator's inventory / effect HUD exactly like vanilla.
             if (hudTick % 5 == 0) syncEffects(driver, p);
 
-            // Stream the driver's stats to the spectator for the companion HUD (~6.7/s).
-            if (hudTick % 3 == 0) sendHud(g, driver, p);
+            // Stream the driver's stats to the spectator every tick — the payload is a handful of
+            // scalars now (items ride on the shared inventory, tints on the mirrored effects), so
+            // per-tick costs almost nothing and hotbar-slot/food changes show up without the extra
+            // latency the old 3-tick throttle added on top of ping.
+            sendHud(g, driver, p);
         }
     }
 
     private void sendHud(Group g, ServerPlayer driver, ServerPlayer spectator) {
-        Inventory inv = driver.getInventory();
-        List<ItemStack> items = new ArrayList<>(inv.getContainerSize());
-        for (int i = 0; i < inv.getContainerSize(); i++) items.add(inv.getItem(i).copy());
-        // Status flags that recolor the vanilla heart/hunger sprites, matching how the
-        // driver's own HUD would look (Gui.HeartType priority: poison > wither > frozen).
-        boolean poison = driver.hasEffect(MobEffects.POISON);
-        boolean wither = driver.hasEffect(MobEffects.WITHER);
-        boolean frozen = driver.isFullyFrozen();
-        boolean hunger = driver.hasEffect(MobEffects.HUNGER);
+        // Keep the spectator's server-side selected slot on the driver's. The inventory is
+        // shared, so this makes the spectator "hold" the same weapon — the server then applies
+        // the same attack-speed attribute modifier and syncs it to their client, which is the
+        // divisor in the cooldown-indicator math. Without it the indicator's length would come
+        // from whatever item sat in the spectator's own stale slot.
+        int slot = driver.getInventory().getSelectedSlot();
+        spectator.getInventory().setSelectedSlot(slot);
+        com.controlswap.mixin.LivingEntityTickerAccessor tickers =
+                (com.controlswap.mixin.LivingEntityTickerAccessor) driver;
         SpectatorHudPayload payload = new SpectatorHudPayload(
                 driver.getHealth(), driver.getMaxHealth(), driver.getAbsorptionAmount(),
-                driver.getArmorValue(), driver.getFoodData().getFoodLevel(),
-                driver.getFoodData().getSaturationLevel(),
+                driver.getFoodData().getFoodLevel(), driver.getFoodData().getSaturationLevel(),
                 driver.experienceLevel, driver.experienceProgress,
-                driver.getAirSupply(), driver.getMaxAirSupply(), inv.getSelectedSlot(),
-                driver.getOffhandItem().copy(), items, g.spectatorBlindness,
-                poison, wither, frozen, hunger);
+                driver.getAirSupply(), slot,
+                tickers.controlswap$getAttackStrengthTicker(),
+                tickers.controlswap$getItemSwapTicker(),
+                g.spectatorBlindness);
         ServerPlayNetworking.send(spectator, payload);
     }
 

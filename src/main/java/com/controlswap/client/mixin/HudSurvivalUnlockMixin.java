@@ -4,6 +4,7 @@ import com.controlswap.client.SpectatorHudState;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Hud;
 import net.minecraft.client.multiplayer.MultiPlayerGameMode;
+import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.level.GameType;
 import org.spongepowered.asm.mixin.Mixin;
@@ -13,20 +14,21 @@ import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 /**
- * Unlocks the real vanilla survival HUD for a Control Swap spectator (the overhaul path).
+ * Unlocks the real vanilla survival HUD for a Control Swap spectator.
  *
- * <p>Vanilla's {@code Hud.extractHotbarAndDecorations} gates the survival hotbar/health/food/armor/
- * air branch behind two render-time checks: {@code gameMode.getPlayerMode() == SPECTATOR} (→ draws
- * the spectator menu instead of the item hotbar) and {@code gameMode.canHurtPlayer()} (→ draws the
- * health/food/armor rows). Both of those extraction methods already read {@code getCameraPlayer()},
- * which for a camera-locked spectator resolves to the driver — so the moment we take the survival
- * branch, every bar shows the driver's live values with no per-field mirroring. Add-on HUD mods that
- * hook these same vanilla methods (AppleSkin, etc.) then render for spectators too, which the old
- * reconstructed {@link com.controlswap.client.SpectatorHudElement} could never allow.</p>
+ * <p>Vanilla's {@code Hud.extractHotbarAndDecorations}/{@code extractCrosshair} gate the survival
+ * hotbar/health/food/armor/air/crosshair behind render-time checks — {@code getPlayerMode() ==
+ * SPECTATOR} (→ the spectator menu instead of the item hotbar) and {@code canHurtPlayer()} (→ the
+ * health/food/armor rows). We flip those checks to survival while spectating so vanilla draws the
+ * real HUD, and point its source player ({@code getCameraPlayer()}) at the LOCAL player — whose
+ * items/equipment ride on the team body via the shared-inventory mixin and whose remaining stats we
+ * mirror each tick ({@code ControlSwapClient#mirrorDriverToLocal}). Reading one consistent local
+ * player is also what lets add-on HUD mods (AppleSkin, etc.) — which read {@code mc.player} — render
+ * for spectators and agree with the bars.</p>
  *
- * <p>Both redirects are scoped to {@code extractHotbarAndDecorations} and are no-ops unless
- * {@link SpectatorHudState#renderNativeHud()} — so this only affects <em>rendering</em>, never the
- * real (still SPECTATOR) interaction/movement gamemode, and normal free spectators are untouched.</p>
+ * <p>Everything is scoped to those render methods and a no-op unless
+ * {@link SpectatorHudState#spectating()}, so this only affects <em>rendering</em>, never the real
+ * (still SPECTATOR) interaction/movement gamemode, and normal free spectators are untouched.</p>
  */
 @Mixin(Hud.class)
 public abstract class HudSurvivalUnlockMixin {
@@ -35,14 +37,58 @@ public abstract class HudSurvivalUnlockMixin {
             at = @At(value = "INVOKE",
                     target = "Lnet/minecraft/client/multiplayer/MultiPlayerGameMode;getPlayerMode()Lnet/minecraft/world/level/GameType;"))
     private GameType controlswap$renderAsBody(MultiPlayerGameMode mode) {
-        return SpectatorHudState.renderNativeHud() ? GameType.SURVIVAL : mode.getPlayerMode();
+        return SpectatorHudState.spectating() ? GameType.SURVIVAL : mode.getPlayerMode();
     }
 
     @Redirect(method = "extractHotbarAndDecorations",
             at = @At(value = "INVOKE",
                     target = "Lnet/minecraft/client/multiplayer/MultiPlayerGameMode;canHurtPlayer()Z"))
     private boolean controlswap$showHealthRows(MultiPlayerGameMode mode) {
-        return SpectatorHudState.renderNativeHud() || mode.canHurtPlayer();
+        return SpectatorHudState.spectating() || mode.canHurtPlayer();
+    }
+
+    /**
+     * Draw the crosshair for a Control Swap spectator. Vanilla's {@code extractCrosshair} skips the
+     * crosshair in SPECTATOR mode (unless it's over an interactable), so flip that same gamemode
+     * check to survival. The attack-strength indicator beneath it reads the local player's ticker,
+     * which {@code ControlSwapClient#mirrorDriverToLocal} replays from the driver.
+     */
+    @Redirect(method = "extractCrosshair",
+            at = @At(value = "INVOKE",
+                    target = "Lnet/minecraft/client/multiplayer/MultiPlayerGameMode;getPlayerMode()Lnet/minecraft/world/level/GameType;"))
+    private GameType controlswap$crosshairAsBody(MultiPlayerGameMode mode) {
+        return SpectatorHudState.spectating() ? GameType.SURVIVAL : mode.getPlayerMode();
+    }
+
+    /**
+     * Unlock the XP side of the contextual info bar (XP ↔ locator ↔ vehicle-jump slot). Vanilla
+     * gates it on {@code hasExperience()} — {@code localPlayerMode.isSurvival()}, false for a
+     * spectator — in both the state chooser ({@code nextContextualInfoState}) and the render pass
+     * (which also draws the level number). With the local player's XP mirrored from the driver
+     * (including the "prioritize XP for 100 ticks after a change" start tick), the bar then swaps
+     * between XP and locator exactly like the driver's own screen.
+     */
+    @Redirect(method = {"extractHotbarAndDecorations", "nextContextualInfoState"},
+            at = @At(value = "INVOKE",
+                    target = "Lnet/minecraft/client/multiplayer/MultiPlayerGameMode;hasExperience()Z"))
+    private boolean controlswap$xpBarAsBody(MultiPlayerGameMode mode) {
+        return SpectatorHudState.spectating() || mode.hasExperience();
+    }
+
+    /**
+     * Mount health bar: vanilla asks the camera player (redirected to the LOCAL player below) for
+     * its vehicle, and a spectator rides nothing — so the driver's horse/strider hearts never
+     * showed (and the food bar wasn't swapped out for them, unlike on the driver's screen). Answer
+     * with the DRIVER's vehicle instead: it's a tracked entity on this client, and its health and
+     * max-health ride on vanilla entity/attribute sync, so the hearts are live.
+     */
+    @Inject(method = "getPlayerVehicleWithHealth", at = @At("HEAD"), cancellable = true)
+    private void controlswap$mountHealthFromDriver(CallbackInfoReturnable<LivingEntity> cir) {
+        Minecraft mc = Minecraft.getInstance();
+        if (SpectatorHudState.spectating()
+                && mc.getCameraEntity() instanceof Player driver && driver != mc.player) {
+            cir.setReturnValue(driver.getVehicle() instanceof LivingEntity mount ? mount : null);
+        }
     }
 
     /**
@@ -59,7 +105,7 @@ public abstract class HudSurvivalUnlockMixin {
      */
     @Inject(method = "getCameraPlayer", at = @At("HEAD"), cancellable = true)
     private void controlswap$hudReadsLocalPlayer(CallbackInfoReturnable<Player> cir) {
-        if (SpectatorHudState.renderNativeHud()) {
+        if (SpectatorHudState.spectating()) {
             cir.setReturnValue(Minecraft.getInstance().player);
         }
     }

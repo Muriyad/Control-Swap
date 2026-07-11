@@ -5,8 +5,11 @@
   "client": [
     "BossHealthOverlayMixin",
     "FogRendererMixin",
-    "GuiContextualBarMixin",
+    "GameRendererHandMixin",
     "HudSurvivalUnlockMixin",
+    "ItemInHandRendererMixin",
+    "LivingEntityUseAccessor",
+    "MouseHandlerMixin",
     "PlayerTabOverlayMixin",
     "SpectatorGuiMixin"
   ],

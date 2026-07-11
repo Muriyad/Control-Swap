@@ -5,25 +5,24 @@ import net.minecraft.network.RegistryFriendlyByteBuf;
 import net.minecraft.network.codec.StreamCodec;
 import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
 import net.minecraft.resources.Identifier;
-import net.minecraft.world.item.ItemStack;
-
-import java.util.ArrayList;
-import java.util.List;
 
 /**
- * Snapshot of the current driver's body, sent from the server to that team's
- * spectating clients so the companion client mod can render their HUD
- * (health/hunger/armor/xp, air, hotbar + offhand, and full inventory).
+ * Per-tick snapshot of the current driver's stats, sent from the server to that team's
+ * spectating clients. The client mirrors these onto the local player so the real vanilla
+ * HUD (unlocked for spectators by the render mixins) and add-on HUD mods read live values.
+ *
+ * <p>Only carries what is NOT already on the spectator's client by vanilla means: food,
+ * saturation, XP, the selected hotbar slot and the two hand-cooldown tickers (attack
+ * strength + item swap) are never synced for remote players. Health/absorption/air ride
+ * along purely as a fallback for the gaps when the driver entity isn't loaded client-side
+ * (dimension change) — when it is, the client prefers the entity's own synced data, which
+ * updates every tick. Items and equipment need no packet at all: the shared-inventory
+ * mixin points the spectator's own inventory at the team body server-side.</p>
  */
 public record SpectatorHudPayload(
         float health, float maxHealth, float absorption,
-        int armor, int food, float saturation, int xpLevel, float xpProgress,
-        int air, int maxAir, int selectedSlot,
-        ItemStack offhand, List<ItemStack> items,
-        boolean blind,
-        // Status flags that recolor the hearts (poison/wither/frozen, priority in that order)
-        // and the hunger bar (hunger effect), mirroring the driver's own vanilla HUD.
-        boolean poison, boolean wither, boolean frozen, boolean hunger
+        int food, float saturation, int xpLevel, float xpProgress,
+        int air, int selectedSlot, int attackTicker, int itemSwapTicker, boolean blind
 ) implements CustomPacketPayload {
 
     public static final Type<SpectatorHudPayload> TYPE =
@@ -36,47 +35,32 @@ public record SpectatorHudPayload(
         buf.writeFloat(p.health);
         buf.writeFloat(p.maxHealth);
         buf.writeFloat(p.absorption);
-        buf.writeVarInt(p.armor);
         buf.writeVarInt(p.food);
         buf.writeFloat(p.saturation);
         buf.writeVarInt(p.xpLevel);
         buf.writeFloat(p.xpProgress);
         buf.writeVarInt(p.air);
-        buf.writeVarInt(p.maxAir);
         buf.writeVarInt(p.selectedSlot);
-        ItemStack.OPTIONAL_STREAM_CODEC.encode(buf, p.offhand);
-        buf.writeVarInt(p.items.size());
-        for (ItemStack s : p.items) ItemStack.OPTIONAL_STREAM_CODEC.encode(buf, s);
+        buf.writeVarInt(p.attackTicker);
+        buf.writeVarInt(p.itemSwapTicker);
         buf.writeBoolean(p.blind);
-        buf.writeBoolean(p.poison);
-        buf.writeBoolean(p.wither);
-        buf.writeBoolean(p.frozen);
-        buf.writeBoolean(p.hunger);
     }
 
     private static SpectatorHudPayload decode(RegistryFriendlyByteBuf buf) {
         float health = buf.readFloat();
         float maxHealth = buf.readFloat();
         float absorption = buf.readFloat();
-        int armor = buf.readVarInt();
         int food = buf.readVarInt();
         float saturation = buf.readFloat();
         int xpLevel = buf.readVarInt();
         float xpProgress = buf.readFloat();
         int air = buf.readVarInt();
-        int maxAir = buf.readVarInt();
         int selectedSlot = buf.readVarInt();
-        ItemStack offhand = ItemStack.OPTIONAL_STREAM_CODEC.decode(buf);
-        int n = buf.readVarInt();
-        List<ItemStack> items = new ArrayList<>(n);
-        for (int i = 0; i < n; i++) items.add(ItemStack.OPTIONAL_STREAM_CODEC.decode(buf));
+        int attackTicker = buf.readVarInt();
+        int itemSwapTicker = buf.readVarInt();
         boolean blind = buf.readBoolean();
-        boolean poison = buf.readBoolean();
-        boolean wither = buf.readBoolean();
-        boolean frozen = buf.readBoolean();
-        boolean hunger = buf.readBoolean();
-        return new SpectatorHudPayload(health, maxHealth, absorption, armor, food, saturation, xpLevel, xpProgress,
-                air, maxAir, selectedSlot, offhand, items, blind, poison, wither, frozen, hunger);
+        return new SpectatorHudPayload(health, maxHealth, absorption, food, saturation,
+                xpLevel, xpProgress, air, selectedSlot, attackTicker, itemSwapTicker, blind);
     }
 
     @Override

@@ -5,6 +5,7 @@
   "mixins": [
     "EntityEquipmentMixin",
     "InventoryMixin",
+    "LivingEntityTickerAccessor",
     "LivingEntityWaypointMixin",
     "PlayerAdvancementsMixin",
     "PlayerDataStorageMixin",
