@@ -2,6 +2,7 @@ package com.controlswap;
 
 import com.controlswap.command.Commands;
 import com.controlswap.game.GroupManager;
+import com.controlswap.net.BodyCooldownsPayload;
 import com.controlswap.net.BossFacesPayload;
 import com.controlswap.net.SpectatorHudPayload;
 import net.fabricmc.api.ModInitializer;
@@ -29,6 +30,7 @@ public class ControlSwapMod implements ModInitializer {
         // Register the spectator-HUD payload so the server can send it and clients receive it.
         PayloadTypeRegistry.clientboundPlay().register(SpectatorHudPayload.TYPE, SpectatorHudPayload.CODEC);
         PayloadTypeRegistry.clientboundPlay().register(BossFacesPayload.TYPE, BossFacesPayload.CODEC);
+        PayloadTypeRegistry.clientboundPlay().register(BodyCooldownsPayload.TYPE, BodyCooldownsPayload.CODEC);
 
         ServerLifecycleEvents.SERVER_STARTED.register(server -> {
             manager = new GroupManager(server);

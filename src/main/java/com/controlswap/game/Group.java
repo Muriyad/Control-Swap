@@ -51,6 +51,34 @@ public class Group {
     // horse-family mount each tick made the spectator camera's pitch snap (jitter). Runtime only.
     public transient int lastVehicleId = -1;
 
+    // Server-side replay of the driver's mount-jump charge, streamed to spectators in the HUD
+    // payload. The charge itself is client-local on the driver (only the release reaches the
+    // server), but the held jump key is input-synced, so GroupManager reruns the vanilla charge
+    // formula off it each tick. Runtime only.
+    public transient boolean jumpHeld = false;
+    public transient int jumpRidingTicks = 0;
+    public transient float jumpRidingScale = 0f;
+
+    // Server-side replay of the driver's CLIENT hand-cooldown tickers (crosshair attack
+    // indicator + first-person hand dip), streamed to spectators. The server's own tickers
+    // can't be used: vanilla zeroes them on EVERY swing packet (ServerPlayer.swing), so mining
+    // pinned the spectator's hand down. The driver's client only resets on a real melee attack
+    // (attack ticker) or a held-item type change (both) — GroupManager replays exactly that.
+    // Runtime only.
+    public transient int replayAttackTicker = 100;
+    public transient int replaySwapTicker = 100;
+    public transient ItemStack lastMainHand = ItemStack.EMPTY;
+    public transient int lastAttackTick = -100; // driver.tickCount of the last melee hit
+    public transient int lastMiningActionTick = -100; // driver.tickCount of the last block-break action
+    public transient int pendingAbortTick = -1; // ABORT seen, waiting to see if a START follows (retarget)
+    public transient int lastUseTick = -100; // driver.tickCount of the last right-click interaction
+
+    // Signature of the body's item-cooldown SET (groups + their totals) as last streamed to members.
+    // We only resend BodyCooldownsPayload when this changes — a cooldown added/removed — and let each
+    // client tick its own ItemCooldowns down between updates (vanilla's own send-once-then-simulate
+    // model). -1 forces a resend (e.g. after a swap re-applies cooldowns). Runtime only.
+    public transient long lastCooldownSig = 0L;
+
     // Vehicle the driver was riding when they logged out, captured at disconnect (PlayerListMixin)
     // before vanilla would delete it with the player. The next swap re-seats the new driver on it
     // so the body keeps the boat/horse instead of it vanishing. Cleared once consumed. Runtime only.

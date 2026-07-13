@@ -21,8 +21,9 @@ import net.minecraft.resources.Identifier;
  */
 public record SpectatorHudPayload(
         float health, float maxHealth, float absorption,
-        int food, float saturation, int xpLevel, float xpProgress,
-        int air, int selectedSlot, int attackTicker, int itemSwapTicker, boolean blind
+        int food, float saturation, float exhaustion, int xpLevel, float xpProgress,
+        int air, int selectedSlot, int attackTicker, int itemSwapTicker,
+        float jumpScale, boolean blind
 ) implements CustomPacketPayload {
 
     public static final Type<SpectatorHudPayload> TYPE =
@@ -37,12 +38,14 @@ public record SpectatorHudPayload(
         buf.writeFloat(p.absorption);
         buf.writeVarInt(p.food);
         buf.writeFloat(p.saturation);
+        buf.writeFloat(p.exhaustion);
         buf.writeVarInt(p.xpLevel);
         buf.writeFloat(p.xpProgress);
         buf.writeVarInt(p.air);
         buf.writeVarInt(p.selectedSlot);
         buf.writeVarInt(p.attackTicker);
         buf.writeVarInt(p.itemSwapTicker);
+        buf.writeFloat(p.jumpScale);
         buf.writeBoolean(p.blind);
     }
 
@@ -52,15 +55,18 @@ public record SpectatorHudPayload(
         float absorption = buf.readFloat();
         int food = buf.readVarInt();
         float saturation = buf.readFloat();
+        float exhaustion = buf.readFloat();
         int xpLevel = buf.readVarInt();
         float xpProgress = buf.readFloat();
         int air = buf.readVarInt();
         int selectedSlot = buf.readVarInt();
         int attackTicker = buf.readVarInt();
         int itemSwapTicker = buf.readVarInt();
+        float jumpScale = buf.readFloat();
         boolean blind = buf.readBoolean();
-        return new SpectatorHudPayload(health, maxHealth, absorption, food, saturation,
-                xpLevel, xpProgress, air, selectedSlot, attackTicker, itemSwapTicker, blind);
+        return new SpectatorHudPayload(health, maxHealth, absorption, food, saturation, exhaustion,
+                xpLevel, xpProgress, air, selectedSlot, attackTicker, itemSwapTicker,
+                jumpScale, blind);
     }
 
     @Override

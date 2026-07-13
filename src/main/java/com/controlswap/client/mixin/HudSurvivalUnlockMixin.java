@@ -4,7 +4,9 @@ import com.controlswap.client.SpectatorHudState;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Hud;
 import net.minecraft.client.multiplayer.MultiPlayerGameMode;
+import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.PlayerRideableJumping;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.level.GameType;
 import org.spongepowered.asm.mixin.Mixin;
@@ -73,6 +75,21 @@ public abstract class HudSurvivalUnlockMixin {
                     target = "Lnet/minecraft/client/multiplayer/MultiPlayerGameMode;hasExperience()Z"))
     private boolean controlswap$xpBarAsBody(MultiPlayerGameMode mode) {
         return SpectatorHudState.spectating() || mode.hasExperience();
+    }
+
+    /**
+     * Mount jump bar: the contextual-slot chooser and its prioritizer ask the LOCAL player for a
+     * jumpable mount — a spectator rides nothing, so the bar never appeared. Answer with the
+     * DRIVER's mount. The charge fill riding on {@code getJumpRidingScale()} is mirrored from the
+     * payload (the server replays it off the driver's synced jump input), so the bar charges and
+     * releases in step with the driver's screen.
+     */
+    @Redirect(method = {"nextContextualInfoState", "willPrioritizeJumpInfo"},
+            at = @At(value = "INVOKE",
+                    target = "Lnet/minecraft/client/player/LocalPlayer;jumpableVehicle()Lnet/minecraft/world/entity/PlayerRideableJumping;"))
+    private PlayerRideableJumping controlswap$jumpBarVehicle(LocalPlayer player) {
+        return SpectatorHudState.spectating()
+                ? SpectatorHudState.driverJumpableVehicle() : player.jumpableVehicle();
     }
 
     /**

@@ -13,8 +13,8 @@ Works with **vanilla clients** — only the server needs the mod.
 - **Teams (groups).** Each group is one character controlled by an ordered list
   of players. Any number of groups run in parallel.
 - **Full shared-state handoff** on each swap: inventory, armor, offhand, ender
-  chest, health, hunger/saturation, XP, status effects, air, fire, fall
-  distance, position + rotation, velocity, and dimension.
+  chest, health, hunger/saturation, XP, status effects, air, fire, freeze progress,
+  attack cooldown, fall distance, position + rotation, velocity, and dimension.
 - **Edge cases handled:**
   - *Death* — announced; the respawned driver resumes as the body (vanilla
     keepInventory rules apply).
@@ -41,12 +41,16 @@ Works with **vanilla clients** — only the server needs the mod.
   copied to the whole team, so the body always respawns in the same place no matter
   who was driving when it died.
 - **Real driver HUD for spectators** — instead of a reconstructed overlay, spectators see the
-  *actual* vanilla HUD driving the driver's body: hotbar, hearts (recolored for poison/wither/
-  freezing), hunger (rotten sprites under the Hunger effect), armor, air, the crosshair, and the
-  first-person hand + held item swinging in step. It works by unlocking the survival HUD render
-  path for the spectator and mirroring the driver's live state onto the local player, so third-party
-  HUD mods that read the local player (e.g. **AppleSkin**) render for spectators too. Requires the
-  mod on the client (vanilla clients still play normally, just without the enhanced spectator HUD).
+  *actual* vanilla HUD driving the driver's body: hotbar, hearts (damage/heal flashes, poison/
+  wither/freezing tints), hunger (rotten sprites under the Hunger effect), armor, air with bubble
+  pops, XP/locator bar, mount health + jump-charge bar, the crosshair with the live
+  **attack-cooldown indicator**, and the first-person hand in the driver's skin — swinging,
+  dipping on hits/misses/item swaps (with vanilla's exact triggers), and playing item-use
+  animations (bow draw, eating, shield, spyglass). Screen overlays (fire, underwater) follow the
+  driver too. It works by unlocking the survival HUD render path for the spectator and mirroring
+  the driver's live state onto the local player, so third-party HUD mods that read the local
+  player (e.g. **AppleSkin**) render for spectators too. Requires the mod on the client (vanilla
+  clients still play normally, just without the enhanced spectator HUD).
 - **Now/Next indicator** — a per-team boss bar (`current ▶ next ⏱ 12s`, draining
   progress) shown **only to that team's members**.
 - **Team color-coding (applied as soon as a player joins a team):**

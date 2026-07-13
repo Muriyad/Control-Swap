@@ -1,5 +1,8 @@
 package com.controlswap.game;
 
+import com.controlswap.mixin.CooldownInstanceAccessor;
+import com.controlswap.mixin.ItemCooldownsAccessor;
+import com.controlswap.net.BodyCooldownsPayload;
 import com.controlswap.net.BossFacesPayload;
 import com.controlswap.net.SpectatorHudPayload;
 import com.controlswap.share.EquipMap;
@@ -10,6 +13,7 @@ import net.minecraft.advancements.AdvancementHolder;
 import net.minecraft.core.NonNullList;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.game.ClientboundPlayerInfoUpdatePacket;
+import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket;
 import net.minecraft.network.protocol.game.ClientboundSetCameraPacket;
 import net.minecraft.network.protocol.game.ClientboundSetPassengersPacket;
 import net.minecraft.resources.Identifier;
@@ -25,6 +29,7 @@ import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.Mob;
 import net.minecraft.world.entity.NeutralMob;
 import net.minecraft.world.entity.OwnableEntity;
+import net.minecraft.world.entity.PlayerRideableJumping;
 import net.minecraft.world.entity.Relative;
 import net.minecraft.world.entity.TamableAnimal;
 import net.minecraft.world.entity.ai.Brain;
@@ -218,6 +223,7 @@ public class GroupManager {
             if (g.running && !p.getUUID().equals(g.currentDriver())) {
                 g.reseatTicks.put(p.getUUID(), RESEAT_TICKS);
             }
+            if (g.running) g.lastCooldownSig = -1L; // fresh client — resend the body's cooldowns
         }
     }
 
@@ -237,6 +243,7 @@ public class GroupManager {
 
         g.running = true;
         g.paused = false;
+        g.lastCooldownSig = -1L; // force an initial cooldown sync to every member this session
         g.currentIndex = g.order.indexOf(driver.getUUID());
         seedBody(g, driver);        // the starting body is a copy of the first driver's inventory
         g.body.captureFrom(driver); // non-inventory body state (health/food/xp/effects/pos/ender chest)
@@ -303,8 +310,58 @@ public class GroupManager {
             }
 
             enforce(g, driver);
+            sendBodyCooldowns(g, driver);
             updateBossBar(g, driver);
         }
+    }
+
+    /**
+     * Stream the shared body's active item cooldowns (ender pearl/shield/chorus/…) to every team
+     * member so they render on the HUD hotbar with the correct partial sweep. Spectators never
+     * receive the driver's cooldowns by vanilla means, and the vanilla cooldown packet carries only
+     * a duration (so an inherited-on-swap cooldown would restart its sweep from full) — the payload
+     * carries remaining + original total, and {@code ItemCooldownsClientMixin} rebuilds the sweep.
+     *
+     * <p>Like vanilla, we only send when the cooldown SET changes (one added or expired) and let each
+     * client tick its own {@code ItemCooldowns} down in between — no per-tick streaming. The
+     * signature keys off groups + totals (not the ever-changing remaining); a swap forces a resend
+     * ({@code lastCooldownSig = -1}) because re-applying cooldowns to the new driver sends them a
+     * vanilla cooldown packet that would otherwise leave their own client on a full sweep.</p>
+     */
+    private void sendBodyCooldowns(Group g, ServerPlayer driver) {
+        ItemCooldownsAccessor cd = (ItemCooldownsAccessor) driver.getCooldowns();
+        int now = cd.controlswap$tickCount();
+        @SuppressWarnings("unchecked")
+        Map<Identifier, Object> map = (Map<Identifier, Object>) cd.controlswap$cooldowns();
+        List<BodyCooldownsPayload.Entry> list = new ArrayList<>();
+        for (Map.Entry<Identifier, Object> e : map.entrySet()) {
+            CooldownInstanceAccessor inst = (CooldownInstanceAccessor) e.getValue();
+            int remaining = inst.controlswap$endTime() - now;
+            int total = inst.controlswap$endTime() - inst.controlswap$startTime();
+            if (remaining > 0 && total > 0) {
+                list.add(new BodyCooldownsPayload.Entry(e.getKey(), remaining, total));
+            }
+        }
+        list.sort((a, b) -> a.group().compareTo(b.group())); // stable order for a stable signature
+        long sig = cooldownSignature(list);
+        if (sig == g.lastCooldownSig) return; // set unchanged — clients simulate the countdown
+        BodyCooldownsPayload payload = new BodyCooldownsPayload(list);
+        for (UUID u : g.order) {
+            ServerPlayer p = server.getPlayerList().getPlayer(u);
+            if (p != null) ServerPlayNetworking.send(p, payload);
+        }
+        g.lastCooldownSig = sig;
+    }
+
+    /** Signature of the cooldown set (groups + totals, NOT remaining). Empty set = 0. */
+    private static long cooldownSignature(List<BodyCooldownsPayload.Entry> list) {
+        if (list.isEmpty()) return 0L;
+        long sig = 1L;
+        for (BodyCooldownsPayload.Entry e : list) {
+            sig = sig * 1000003L + e.group().hashCode();
+            sig = sig * 1000003L + e.total();
+        }
+        return sig;
     }
 
     /**
@@ -393,6 +450,8 @@ public class GroupManager {
         int vehicleId = vehicle == null ? -1 : vehicle.getId();
         boolean vehicleChanged = vehicleId != g.lastVehicleId;
         g.lastVehicleId = vehicleId;
+        updateJumpCharge(g, driver, vehicle);
+        updateHandTickers(g, driver);
         for (UUID u : g.order) {
             if (u.equals(driver.getUUID())) continue;
             ServerPlayer p = server.getPlayerList().getPlayer(u);
@@ -412,6 +471,7 @@ public class GroupManager {
                         Set.<Relative>of(), driver.getYRot(), driver.getXRot(), false);
             }
             if (crossedDim && vehicle != null) g.reseatTicks.put(u, RESEAT_TICKS);
+            if (crossedDim) g.lastCooldownSig = -1L; // rebuilt client on dim change — resend cooldowns
 
             // Spectate the driver themselves, so the view is the pilot's eyes and look direction.
             // Keep the server-side camera reference correct...
@@ -454,6 +514,147 @@ public class GroupManager {
         }
     }
 
+    /**
+     * Replay the driver's mount-jump charge for the spectator HUD's jump bar. The charge is
+     * client-local on the driver — only the release is sent — but the held jump key IS synced
+     * (player input packets), so rerun the exact state machine from {@code LocalPlayer.aiStep}:
+     * while held, {@code ticks*0.1} up to full at 10 ticks then easing back toward 0.8; on
+     * release the ticks go to -10 and count back up with the scale KEPT — that's vanilla's
+     * 10-tick freeze showing the final jump charge before the bar clears. The vehicle's own
+     * jump cooldown (camel dash) needs no replay: it's armed client-side off the synced DASH
+     * flag, so the driver's mount reads correctly on spectator clients too.
+     */
+    private void updateJumpCharge(Group g, ServerPlayer driver, Entity vehicle) {
+        boolean held = driver.getLastClientInput().jump();
+        if (vehicle instanceof PlayerRideableJumping jumpable && jumpable.getJumpCooldown() == 0) {
+            if (g.jumpRidingTicks < 0) {
+                g.jumpRidingTicks++;
+                if (g.jumpRidingTicks == 0) g.jumpRidingScale = 0f;
+            }
+            if (g.jumpHeld && !held) {
+                g.jumpRidingTicks = -10; // released: freeze the final charge for 10 ticks
+            } else if (!g.jumpHeld && held) {
+                g.jumpRidingTicks = 0;
+                g.jumpRidingScale = 0f;
+            } else if (held) {
+                g.jumpRidingTicks++;
+                g.jumpRidingScale = g.jumpRidingTicks < 10
+                        ? g.jumpRidingTicks * 0.1f
+                        : 0.8f + 2.0f / (g.jumpRidingTicks - 9) * 0.1f;
+            }
+        } else {
+            g.jumpRidingTicks = 0;
+            g.jumpRidingScale = 0f;
+        }
+        g.jumpHeld = held;
+    }
+
+    /**
+     * Replay the DRIVER'S CLIENT hand-cooldown tickers for the spectator HUD. The server's own
+     * copies can't be streamed: vanilla resets them on every swing packet ({@code
+     * ServerPlayer.swing}), so mining — a swing every tick — pinned the spectator's crosshair
+     * indicator and first-person hand at zero while the driver's own hand stayed up. The
+     * driver's client instead just counts both up each tick ({@code Player.tick}), resets both
+     * on a held-item TYPE change (replicated below from {@code Player.tick}), and resets the
+     * attack ticker on a real melee attack ({@code Player.onAttack}, hooked in PlayerMixin →
+     * {@link #onDriverAttack}).
+     */
+    private void updateHandTickers(Group g, ServerPlayer driver) {
+        g.replayAttackTicker++;
+        g.replaySwapTicker++;
+        // A standalone ABORT (no START followed) = the driver stopped mining mid-block, which
+        // resets their client's whole hand cooldown — see onDriverBlockAction.
+        if (g.pendingAbortTick >= 0 && driver.tickCount - g.pendingAbortTick > 1) {
+            g.replayAttackTicker = 0;
+            g.replaySwapTicker = 0;
+            g.pendingAbortTick = -1;
+        }
+        ItemStack current = driver.getMainHandItem();
+        if (!ItemStack.matches(g.lastMainHand, current)) {
+            if (!ItemStack.isSameItem(g.lastMainHand, current)) {
+                g.replayAttackTicker = 0;
+                g.replaySwapTicker = 0;
+            }
+            g.lastMainHand = current.copy();
+        }
+    }
+
+    /**
+     * The driver landed a real melee attack — restart the replayed attack cooldown AND the
+     * hand dip. That's exactly what the driver's own client does on an entity hit:
+     * {@code MultiPlayerGameMode.attack} follows {@code player.attack} with a client-only
+     * full {@code resetAttackStrengthTicker()}, so the held item dips on hits too.
+     */
+    public void onDriverAttack(ServerPlayer p) {
+        Group g = groupOf(p.getUUID());
+        if (g != null && g.running && p.getUUID().equals(g.currentDriver())) {
+            g.replayAttackTicker = 0;
+            g.replaySwapTicker = 0;
+            g.lastAttackTick = p.tickCount; // marks the swing that trails this hit (see onDriverSwing)
+        }
+    }
+
+    /**
+     * A swing packet from the driver. On the driver's own client, a swing at AIR resets the
+     * whole hand cooldown ({@code Minecraft.startAttack}'s MISS branch calls the full
+     * {@code resetAttackStrengthTicker}) — and the swing packet is the only trace of a miss
+     * the server ever sees. Rule out the other two swing sources and treat the rest as misses:
+     * mining swings (the block-breaking tracker is live) and the swing that accompanies a
+     * melee hit (its attack packet landed within the last tick and {@link #onDriverAttack}
+     * already performed the full reset for it).
+     */
+    public void onDriverSwing(ServerPlayer p) {
+        Group g = groupOf(p.getUUID());
+        if (g == null || !g.running || !p.getUUID().equals(g.currentDriver())) return;
+        if (((com.controlswap.mixin.ServerPlayerGameModeAccessor) p.gameMode)
+                .controlswap$isDestroyingBlock()) return;
+        if (p.tickCount - g.lastAttackTick <= 1) return;
+        // Swings near a block-break action aren't misses either: after a block completes, the
+        // client waits destroyDelay (5 ticks) before STARTing the next one but keeps swinging
+        // the whole time, so anything inside that window is part of the mining streak.
+        if (p.tickCount - g.lastMiningActionTick <= 7) return;
+        // Nor is the arm-swing that follows a successful right-click interaction (stripping a
+        // log, making a path, tilling, shearing, …) — those swing without any cooldown reset
+        // on the driver's client.
+        if (p.tickCount - g.lastUseTick <= 1) return;
+        g.replayAttackTicker = 0;
+        g.replaySwapTicker = 0;
+    }
+
+    /**
+     * A right-click interaction from the driver (use item on a block / in the air / on an
+     * entity). On success the client swings the arm but never touches the hand cooldown, so
+     * timestamp it to exempt that swing from the air-miss rule above.
+     */
+    public void onDriverUse(ServerPlayer p) {
+        Group g = groupOf(p.getUUID());
+        if (g != null && g.running && p.getUUID().equals(g.currentDriver())) {
+            g.lastUseTick = p.tickCount;
+        }
+    }
+
+    /**
+     * A block-break action from the driver. Timestamps it for the swing filter above, and
+     * mirrors the one reset the driver's client really performs around mining: STOPPING
+     * mid-block ({@code MultiPlayerGameMode.stopDestroyBlock} sends ABORT and calls the full
+     * {@code resetAttackStrengthTicker}). An ABORT alone is ambiguous though — retargeting a
+     * different block mid-mine also sends one (from {@code startDestroyBlock}, WITHOUT the
+     * client reset), immediately followed by the new block's START. So the reset is deferred
+     * a tick: a START on its heels cancels it (retarget, no dip — matching vanilla), a
+     * standalone ABORT applies it in {@code updateHandTickers}. Finishing a block resets
+     * nothing, also matching the driver's screen.
+     */
+    public void onDriverBlockAction(ServerPlayer p, ServerboundPlayerActionPacket.Action action) {
+        Group g = groupOf(p.getUUID());
+        if (g == null || !g.running || !p.getUUID().equals(g.currentDriver())) return;
+        g.lastMiningActionTick = p.tickCount;
+        if (action == ServerboundPlayerActionPacket.Action.ABORT_DESTROY_BLOCK) {
+            g.pendingAbortTick = p.tickCount;
+        } else if (action == ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK) {
+            g.pendingAbortTick = -1;
+        }
+    }
+
     private void sendHud(Group g, ServerPlayer driver, ServerPlayer spectator) {
         // Keep the spectator's server-side selected slot on the driver's. The inventory is
         // shared, so this makes the spectator "hold" the same weapon — the server then applies
@@ -462,15 +663,14 @@ public class GroupManager {
         // from whatever item sat in the spectator's own stale slot.
         int slot = driver.getInventory().getSelectedSlot();
         spectator.getInventory().setSelectedSlot(slot);
-        com.controlswap.mixin.LivingEntityTickerAccessor tickers =
-                (com.controlswap.mixin.LivingEntityTickerAccessor) driver;
+        float exhaustion = ((com.controlswap.mixin.FoodDataAccessor) driver.getFoodData()).controlswap$getExhaustion();
         SpectatorHudPayload payload = new SpectatorHudPayload(
                 driver.getHealth(), driver.getMaxHealth(), driver.getAbsorptionAmount(),
-                driver.getFoodData().getFoodLevel(), driver.getFoodData().getSaturationLevel(),
+                driver.getFoodData().getFoodLevel(), driver.getFoodData().getSaturationLevel(), exhaustion,
                 driver.experienceLevel, driver.experienceProgress,
                 driver.getAirSupply(), slot,
-                tickers.controlswap$getAttackStrengthTicker(),
-                tickers.controlswap$getItemSwapTicker(),
+                g.replayAttackTicker, g.replaySwapTicker,
+                g.jumpRidingScale,
                 g.spectatorBlindness);
         ServerPlayNetworking.send(spectator, payload);
     }
@@ -524,6 +724,7 @@ public class GroupManager {
             next.startRiding(vehicle, true, true); // keep riding the boat/horse/strider/etc.
         }
         transferEnderPearls(old, next); // pearls teleport their owner — keep them on the body
+        g.lastCooldownSig = -1L; // applyTo re-applied cooldowns (+ a vanilla packet to next) — force a resend to fix next's sweep
         g.timer = g.periodTicks;
         lockSpectators(g, next);
         if (aggro != null) transferAggro(aggro, old, next);
@@ -709,6 +910,7 @@ public class GroupManager {
     public void onPlayerRespawn(ServerPlayer p) {
         Group g = groupOf(p.getUUID());
         if (g == null || !g.running) return;
+        g.lastCooldownSig = -1L; // respawn rebuilds the client — resend the body's cooldowns
         if (p.getUUID().equals(g.currentDriver())) {
             // The respawned driver is the live body again. Respawn rebuilds the player
             // entity (fresh inventory object), so re-seed the body from whatever vanilla

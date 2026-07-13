@@ -7,6 +7,7 @@ import com.controlswap.game.GroupManager;
 import com.controlswap.gui.OrderGui;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.PlayerChatMessage;
+import net.minecraft.network.protocol.game.ServerboundSwingPacket;
 import net.minecraft.network.protocol.game.ServerboundTeleportToEntityPacket;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
@@ -35,6 +36,23 @@ public abstract class ServerGamePacketListenerMixin {
         if (g != null && g.running && player.isSpectator()) {
             ci.cancel();
         }
+    }
+
+    /**
+     * A swing packet from a driver feeds the spectator HUD's hand-cooldown replay: on the
+     * driver's own client an air-miss swing resets the whole cooldown ({@code
+     * Minecraft.startAttack}, MISS branch), and this packet is the only trace of it the server
+     * gets. Anchored on the actual {@code swing} call so it only fires on the main thread
+     * (handleAnimate's off-thread pass re-schedules before reaching it) and only for packets
+     * that pass vanilla's validation. GroupManager rules out the swings that must NOT reset:
+     * mining and the swing trailing a melee hit.
+     */
+    @Inject(method = "handleAnimate",
+            at = @At(value = "INVOKE",
+                    target = "Lnet/minecraft/server/level/ServerPlayer;swing(Lnet/minecraft/world/InteractionHand;)V"))
+    private void controlswap$driverSwung(ServerboundSwingPacket packet, CallbackInfo ci) {
+        GroupManager m = ControlSwapMod.manager();
+        if (m != null) m.onDriverSwing(player);
     }
 
     /**

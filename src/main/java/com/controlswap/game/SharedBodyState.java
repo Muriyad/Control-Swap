@@ -1,6 +1,11 @@
 package com.controlswap.game;
 
+import com.controlswap.mixin.CooldownInstanceAccessor;
+import com.controlswap.mixin.FoodDataAccessor;
+import com.controlswap.mixin.ItemCooldownsAccessor;
+import com.controlswap.mixin.LivingEntityTickerAccessor;
 import net.minecraft.network.protocol.game.ClientboundSetHeldSlotPacket;
+import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
@@ -9,12 +14,16 @@ import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.entity.Pose;
 import net.minecraft.world.entity.Relative;
 import net.minecraft.world.entity.player.Inventory;
+import net.minecraft.world.food.FoodData;
+import net.minecraft.world.item.ItemCooldowns;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.phys.Vec3;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -34,6 +43,17 @@ public class SharedBodyState {
     public float health = 20f;
     public int foodLevel = 20;
     public float saturation = 5f;
+    // Exhaustion (built up by sprinting/jumping/attacking; drains saturation then food) and the
+    // once-a-second regen/starve tick timer — carried so hunger stays continuous across a handoff.
+    public float exhaustion = 0f;
+    public int foodTickTimer = 0;
+
+    // Active item cooldowns (ender pearl, shield, chorus fruit, …). The cooldown belongs to the
+    // shared body, so a swap right after using one can't dodge it. We keep the original total, not
+    // just the remaining, so the next driver's cooldown resumes partway through its sweep instead
+    // of restarting full (getCooldownPercent divides by endTime - startTime).
+    public record Cooldown(int remaining, int total) {}
+    public final Map<Identifier, Cooldown> itemCooldowns = new LinkedHashMap<>();
 
     public int xpLevel = 0;
     public float xpProgress = 0f;
@@ -48,6 +68,12 @@ public class SharedBodyState {
     public int fireTicks = 0;
     public int ticksFrozen = 0; // powder-snow freeze progress, so a swap doesn't reset the timer
     public float fallDistance = 0f;
+
+    // The body's hand-cooldown tickers, carried so a swap right after an attack (or item
+    // switch) can't be used to skip the cooldown — the next driver's attacks are damage-scaled
+    // by the same timers the previous driver left behind.
+    public int attackStrengthTicker = 100;
+    public int itemSwapTicker = 100;
 
     // Movement / pose state so a swap mid-action looks continuous.
     public Pose pose = Pose.STANDING;
@@ -66,8 +92,13 @@ public class SharedBodyState {
         for (int i = 0; i < ec.getContainerSize(); i++) enderChest[i] = ec.getItem(i).copy();
 
         health = p.getHealth();
-        foodLevel = p.getFoodData().getFoodLevel();
-        saturation = p.getFoodData().getSaturationLevel();
+        FoodData food = p.getFoodData();
+        foodLevel = food.getFoodLevel();
+        saturation = food.getSaturationLevel();
+        exhaustion = ((FoodDataAccessor) food).controlswap$getExhaustion();
+        foodTickTimer = ((FoodDataAccessor) food).controlswap$getTickTimer();
+
+        captureCooldowns(p);
 
         xpLevel = p.experienceLevel;
         xpProgress = p.experienceProgress;
@@ -82,6 +113,10 @@ public class SharedBodyState {
         fireTicks = p.getRemainingFireTicks();
         ticksFrozen = p.getTicksFrozen();
         fallDistance = (float) p.fallDistance;
+
+        LivingEntityTickerAccessor tickers = (LivingEntityTickerAccessor) p;
+        attackStrengthTicker = tickers.controlswap$getAttackStrengthTicker();
+        itemSwapTicker = tickers.controlswap$getItemSwapTicker();
 
         pose = p.getPose();
         fallFlying = p.isFallFlying();
@@ -121,8 +156,13 @@ public class SharedBodyState {
         }
 
         p.setHealth(health);
-        p.getFoodData().setFoodLevel(foodLevel);
-        p.getFoodData().setSaturation(saturation);
+        FoodData food = p.getFoodData();
+        food.setFoodLevel(foodLevel);
+        food.setSaturation(saturation);
+        ((FoodDataAccessor) food).controlswap$setExhaustion(exhaustion);
+        ((FoodDataAccessor) food).controlswap$setTickTimer(foodTickTimer);
+
+        applyCooldowns(p);
 
         // Set the fields, then nudge the client XP bar (ServerPlayer resyncs when totalExperience changes).
         p.experienceLevel = xpLevel;
@@ -146,6 +186,10 @@ public class SharedBodyState {
         p.setTicksFrozen(ticksFrozen);
         p.fallDistance = fallDistance;
 
+        LivingEntityTickerAccessor tickers = (LivingEntityTickerAccessor) p;
+        tickers.controlswap$setAttackStrengthTicker(attackStrengthTicker);
+        tickers.controlswap$setItemSwapTicker(itemSwapTicker);
+
         p.setDeltaMovement(velocity);
         p.hurtMarked = true;
 
@@ -161,5 +205,46 @@ public class SharedBodyState {
         if (pose != null) p.setPose(pose);
 
         p.getInventory().setChanged();
+    }
+
+    /** Snapshot the player's live item cooldowns, keeping each one's remaining ticks and original total. */
+    @SuppressWarnings("unchecked")
+    private void captureCooldowns(ServerPlayer p) {
+        itemCooldowns.clear();
+        ItemCooldownsAccessor cd = (ItemCooldownsAccessor) p.getCooldowns();
+        int now = cd.controlswap$tickCount();
+        Map<Identifier, Object> map = (Map<Identifier, Object>) cd.controlswap$cooldowns();
+        for (Map.Entry<Identifier, Object> e : map.entrySet()) {
+            CooldownInstanceAccessor inst = (CooldownInstanceAccessor) e.getValue();
+            int remaining = inst.controlswap$endTime() - now;
+            int total = inst.controlswap$endTime() - inst.controlswap$startTime();
+            if (remaining > 0 && total > 0) itemCooldowns.put(e.getKey(), new Cooldown(remaining, total));
+        }
+    }
+
+    /**
+     * Clear the player's cooldowns and re-apply the body's snapshot, preserving each cooldown's
+     * ORIGINAL total (not just the remaining) so its sweep resumes partway instead of restarting
+     * full. addCooldown always stores {@code (tickCount, tickCount + duration)}, so we briefly shift
+     * tickCount back by the already-elapsed portion around the call: with duration = total, the
+     * stored window becomes {@code (now - elapsed, now + remaining)} — right total, right remaining.
+     * (ServerItemCooldowns still syncs a vanilla cooldown packet to the new driver's own client;
+     * BodyCooldownsPayload corrects that client's sweep next tick.)
+     */
+    @SuppressWarnings("unchecked")
+    private void applyCooldowns(ServerPlayer p) {
+        ItemCooldowns cd = p.getCooldowns();
+        ItemCooldownsAccessor acc = (ItemCooldownsAccessor) cd;
+        Map<Identifier, Object> map = (Map<Identifier, Object>) acc.controlswap$cooldowns();
+        for (Identifier id : new ArrayList<>(map.keySet())) cd.removeCooldown(id);
+        for (Map.Entry<Identifier, Cooldown> e : itemCooldowns.entrySet()) {
+            int remaining = e.getValue().remaining();
+            int total = e.getValue().total();
+            int elapsed = Math.max(0, total - remaining);
+            int now = acc.controlswap$tickCount();
+            acc.controlswap$setTickCount(now - elapsed);
+            cd.addCooldown(e.getKey(), total);
+            acc.controlswap$setTickCount(now);
+        }
     }
 }
