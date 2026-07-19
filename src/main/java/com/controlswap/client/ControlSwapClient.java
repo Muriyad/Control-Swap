@@ -195,6 +195,9 @@ public class ControlSwapClient implements ClientModInitializer {
         if (driver != null) {
             lp.snapTo(driver.getX(), driver.getY(), driver.getZ(), driver.getYRot(), driver.getXRot());
 
+            // (View bobbing for the spectator is driven in AbstractClientPlayerBobMixin — the driver's
+            // bob amplitude AND phase are both frozen as a RemotePlayer, so they're fed there.)
+
             // First-person use animations (bow draw, eating, drinking, shield, spyglass): the
             // driver's use flags ARE synced entity data (bit 1 = using, bit 2 = offhand — plus
             // the riptide-spin bit, mirrored for free), so copy the byte verbatim. The progress

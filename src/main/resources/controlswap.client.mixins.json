@@ -3,6 +3,7 @@
   "package": "com.controlswap.client.mixin",
   "compatibilityLevel": "JAVA_25",
   "client": [
+    "AbstractClientPlayerBobMixin",
     "BossHealthOverlayMixin",
     "FogRendererMixin",
     "GameRendererHandMixin",
