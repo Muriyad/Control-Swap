@@ -303,15 +303,22 @@ public class GroupManager {
                 continue;
             }
 
-            g.timer--;
-            if (g.timer <= 0) {
-                swap(g);
-                continue;
+            // The driver is sitting on the respawn screen: the shared body is dead, so there is
+            // nothing to hand over. Hold the turn until they respawn (which re-seeds the body)
+            // rather than swapping a corpse onto the next member — that would apply 0 health to
+            // them, killing them on the spot, and then the member after that, and so on.
+            boolean respawning = awaitingRespawn(driver);
+            if (!respawning) {
+                g.timer--;
+                if (g.timer <= 0) {
+                    swap(g);
+                    continue;
+                }
             }
 
             enforce(g, driver);
             sendBodyCooldowns(g, driver);
-            updateBossBar(g, driver);
+            updateBossBar(g, driver, respawning);
         }
     }
 
@@ -456,6 +463,11 @@ public class GroupManager {
             if (u.equals(driver.getUUID())) continue;
             ServerPlayer p = server.getPlayerList().getPlayer(u);
             if (p == null) continue;
+            // Dead and still on the respawn screen: their entity is a corpse their client isn't
+            // viewing from, so forcing spectator mode / teleports / a camera lock onto it does
+            // nothing but leave them half-applied. onPlayerRespawn re-binds them the moment they
+            // click through.
+            if (awaitingRespawn(p)) continue;
 
             if (!p.isSpectator()) p.setGameMode(GameType.SPECTATOR);
             ensureShared(g, p); // (re)bind newly-joined / respawned spectators to the body
@@ -704,8 +716,14 @@ public class GroupManager {
             vehicle = old.getVehicle(); // capture before SPECTATOR auto-dismounts them
             if (old.isSleeping()) old.stopSleeping(); // don't hand off a sleeping body
             old.closeContainer(); // return any cursor-held item to the shared inventory
-            g.body.captureFrom(old);   // non-inventory state; the inventory is already shared
-            old.setGameMode(GameType.SPECTATOR); // old keeps viewing the shared body, now read-only
+            // Never snapshot a corpse. A driver forced off the wheel while on the respawn screen
+            // (benched, or the sole eligible member logging back out) would otherwise write 0
+            // health into the body and kill whoever takes over; keep the last live snapshot, and
+            // leave their gamemode alone — onPlayerRespawn puts them in spectator on respawn.
+            if (old.isAlive()) {
+                g.body.captureFrom(old);   // non-inventory state; the inventory is already shared
+                old.setGameMode(GameType.SPECTATOR); // old keeps viewing the shared body, now read-only
+            }
         }
         // A driver who logged out while riding left their vehicle behind (PlayerListMixin kept it
         // alive instead of letting vanilla delete it). Inherit it so the new driver takes the seat.
@@ -967,25 +985,42 @@ public class GroupManager {
             UUID u = g.order.get(((startIndex % n) + n + i) % n);
             if (g.benched.contains(u)) continue; // benched member — never takes the wheel
             ServerPlayer p = server.getPlayerList().getPlayer(u);
-            if (p != null) return p;
+            if (p != null && !awaitingRespawn(p)) return p;
         }
         return null;
     }
 
-    private void updateBossBar(Group g, ServerPlayer driver) {
-        // Show the player who will ACTUALLY take over next — i.e. the next ONLINE member (skipping
-        // anyone disconnected), matching what swap() picks. Falls back to "—" only when the driver
-        // is the sole online member.
+    /**
+     * True while the player is sitting on the respawn screen — dead, but not yet respawned, so
+     * their entity is still in the world with 0 health. Such a member is skipped by the rotation
+     * ({@link #firstOnlineFrom}): handing them the body would put a corpse in the driver's seat,
+     * so nobody could move it and the next driver would inherit 0 health. They rejoin the rotation
+     * automatically once they click respawn.
+     */
+    private static boolean awaitingRespawn(ServerPlayer p) {
+        return p != null && !p.isAlive();
+    }
+
+    private void updateBossBar(Group g, ServerPlayer driver, boolean driverRespawning) {
+        // Show the player who will ACTUALLY take over next — i.e. the next ELIGIBLE member (skipping
+        // anyone disconnected, benched, or sitting on the respawn screen), matching what swap()
+        // picks. Falls back to "—" only when the driver is the sole eligible member.
         ServerPlayer next = firstOnlineFrom(g, g.currentIndex + 1);
         if (next == driver) next = null;
         int secs = Math.max(0, g.timer / 20);
         // FACE_SLOT is two spaces reserved before each name; the client draws the player face
         // over them (BossHealthOverlayMixin), giving "<face><name>  ->  <face><name>  <time>s".
         String nextName = next != null ? name(next) : "—";
-        Component t = Component.literal(FACE_SLOT + name(driver)).withStyle(ChatFormatting.GREEN)
+        // While the driver is on the respawn screen the turn is held (see tick), so say so in the
+        // slot where the countdown normally sits instead of showing a frozen timer.
+        Component tail = driverRespawning
+                ? Component.literal("  respawning...").withStyle(ChatFormatting.RED)
+                : Component.literal("  " + secs + "s").withStyle(ChatFormatting.YELLOW);
+        Component t = Component.literal(FACE_SLOT + name(driver))
+                        .withStyle(driverRespawning ? ChatFormatting.RED : ChatFormatting.GREEN)
                 .append(Component.literal("  ->  ").withStyle(ChatFormatting.GRAY))
                 .append(Component.literal(FACE_SLOT + nextName).withStyle(ChatFormatting.AQUA))
-                .append(Component.literal("  " + secs + "s").withStyle(ChatFormatting.YELLOW));
+                .append(tail);
         g.bossBar.setName(t);
         g.bossBar.setVisible(true);
         // Fill up over the period (empty at the start of a turn, full just before the swap).
