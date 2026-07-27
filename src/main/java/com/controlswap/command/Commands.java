@@ -99,6 +99,10 @@ public class Commands {
                         .then(argument("team", StringArgumentType.word()).suggests(TEAMS)
                                 .then(argument("enabled", BoolArgumentType.bool())
                                         .executes(Commands::blindnessOne))))
+                .then(literal("treatTeamAsPlayer")
+                        // /controlswap treatTeamAsPlayer <true|false> — selectors resolve a team to its driver.
+                        .then(argument("enabled", BoolArgumentType.bool())
+                                .executes(Commands::treatTeamAsPlayer)))
                 .then(literal("status").executes(Commands::status))
         );
     }
@@ -124,15 +128,20 @@ public class Commands {
     private static int addPlayer(CommandContext<CommandSourceStack> c) throws CommandSyntaxException {
         Group g = mgr().group(StringArgumentType.getString(c, "team"));
         if (g == null) return msg(c, "No such group.");
+        // 'controlswap' is a SUPPRESS command (EntityArgumentMixin), so these resolve real individuals.
         Collection<ServerPlayer> players = EntityArgument.getPlayers(c, "players");
-        for (ServerPlayer p : players) mgr().addPlayer(g, p.getUUID());
-        return msg(c, "Added " + players.size() + " player(s) to '" + g.name + "'.");
+        int added = 0;
+        for (ServerPlayer p : players) if (mgr().addPlayer(g, p.getUUID())) added++;
+        return msg(c, "Added " + added + " player(s) to '" + g.name + "'. (now " + g.order.size() + ")");
     }
 
     private static int removePlayer(CommandContext<CommandSourceStack> c) throws CommandSyntaxException {
         Collection<ServerPlayer> players = EntityArgument.getPlayers(c, "players");
-        for (ServerPlayer p : players) mgr().removePlayer(p.getUUID());
-        return msg(c, "Removed " + players.size() + " player(s).");
+        int removed = 0;
+        for (ServerPlayer p : players) if (mgr().removePlayer(p.getUUID())) removed++;
+        int skipped = players.size() - removed;
+        return msg(c, "Removed " + removed + " player(s)."
+                + (skipped > 0 ? " (" + skipped + " weren't on a team)" : ""));
     }
 
     private static int bench(CommandContext<CommandSourceStack> c) throws CommandSyntaxException {
@@ -209,9 +218,17 @@ public class Commands {
         return msg(c, "Spectator blindness for '" + g.name + "' " + (enabled ? "enabled." : "disabled."));
     }
 
+    private static int treatTeamAsPlayer(CommandContext<CommandSourceStack> c) {
+        boolean enabled = BoolArgumentType.getBool(c, "enabled");
+        mgr().setTreatTeamAsPlayer(enabled);
+        return msg(c, "Treat team as player " + (enabled ? "enabled" : "disabled")
+                + " — selectors " + (enabled ? "now resolve each team to its driver." : "target players individually (vanilla)."));
+    }
+
     private static int status(CommandContext<CommandSourceStack> c) {
         StringBuilder sb = new StringBuilder("Control Swap — defaults: period " + (mgr().defaultPeriodTicks() / 20)
-                + "s, blindness " + (mgr().defaultBlindness() ? "on" : "off") + ":");
+                + "s, blindness " + (mgr().defaultBlindness() ? "on" : "off")
+                + ", treatTeamAsPlayer " + (mgr().treatTeamAsPlayer() ? "on" : "off") + ":");
         for (Group g : mgr().groups()) {
             sb.append("\n - ").append(g.name)
                     .append(" (").append(g.order.size()).append(" players) ")

@@ -6,6 +6,7 @@ import com.controlswap.game.GroupManager;
 import net.minecraft.ChatFormatting;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.level.GameType;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
@@ -34,6 +35,19 @@ public abstract class ServerPlayerMixin {
     private void controlswap$shareRespawn(CallbackInfo ci) {
         GroupManager m = ControlSwapMod.manager();
         if (m != null) m.onRespawnConfigSet((ServerPlayer) (Object) this);
+    }
+
+    /**
+     * An actual gamemode change (returns true). If it wasn't the mod's own rotation bookkeeping
+     * and it landed on a running team's driver, it is the TEAM's gamemode now (adventure maps
+     * putting the body in adventure/spectator, an admin /gamemode) — record it so later drivers
+     * inherit it. See {@link GroupManager#onGameModeChange}.
+     */
+    @Inject(method = "setGameMode", at = @At("RETURN"))
+    private void controlswap$gameModeChanged(GameType mode, CallbackInfoReturnable<Boolean> cir) {
+        if (!cir.getReturnValue()) return;
+        GroupManager m = ControlSwapMod.manager();
+        if (m != null) m.onGameModeChange((ServerPlayer) (Object) this, mode);
     }
 
     @Inject(method = "getTabListDisplayName", at = @At("HEAD"), cancellable = true)

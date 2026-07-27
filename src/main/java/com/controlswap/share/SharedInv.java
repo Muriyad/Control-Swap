@@ -35,9 +35,6 @@ public interface SharedInv {
     /** Restore the player's own (stashed) storage and stop sharing. */
     void controlswap$unshare();
 
-    /** Copy the live body contents into the stash, so a following unshare keeps the body. */
-    void controlswap$keepBody();
-
     /** Temporarily restore the stash for disk serialization (no-op if not shared). */
     void controlswap$beginSaveGuard();
 

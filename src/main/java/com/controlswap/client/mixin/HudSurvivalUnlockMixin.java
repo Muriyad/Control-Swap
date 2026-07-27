@@ -16,17 +16,22 @@ import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 /**
- * Unlocks the real vanilla survival HUD for a Control Swap spectator.
+ * Renders the real vanilla HUD for a Control Swap spectator, as the BODY's gamemode.
  *
- * <p>Vanilla's {@code Hud.extractHotbarAndDecorations}/{@code extractCrosshair} gate the survival
- * hotbar/health/food/armor/air/crosshair behind render-time checks — {@code getPlayerMode() ==
- * SPECTATOR} (→ the spectator menu instead of the item hotbar) and {@code canHurtPlayer()} (→ the
- * health/food/armor rows). We flip those checks to survival while spectating so vanilla draws the
- * real HUD, and point its source player ({@code getCameraPlayer()}) at the LOCAL player — whose
- * items/equipment ride on the team body via the shared-inventory mixin and whose remaining stats we
- * mirror each tick ({@code ControlSwapClient#mirrorDriverToLocal}). Reading one consistent local
- * player is also what lets add-on HUD mods (AppleSkin, etc.) — which read {@code mc.player} — render
- * for spectators and agree with the bars.</p>
+ * <p>Vanilla's {@code Hud.extractHotbarAndDecorations}/{@code extractCrosshair} gate the
+ * hotbar/health/food/armor/air/crosshair/XP behind render-time checks that read the LOCAL player's
+ * gamemode — {@code getPlayerMode()} (→ the spectator menu instead of the item hotbar),
+ * {@code canHurtPlayer()} (→ the health/food/armor rows) and {@code hasExperience()} (→ the XP bar).
+ * The local player is a SPECTATOR, so vanilla would draw the spectator HUD. We instead answer these
+ * as if the local player were in the DRIVER's gamemode ({@link SpectatorHudState#driverGameMode()}):
+ * a survival/adventure body draws the full HUD, a creative body hides hearts/hunger/XP, and a
+ * spectator body shows the (empty) spectator HUD — matching what the driver sees. Their source player
+ * ({@code getCameraPlayer()}) is pointed at the LOCAL player — whose items/equipment ride on the team
+ * body via the shared-inventory mixin and whose remaining stats we mirror each tick
+ * ({@code ControlSwapClient#mirrorDriverToLocal}). Reading one consistent local player is also what
+ * lets add-on HUD mods (AppleSkin, etc.) — which read {@code mc.player} — render for spectators and
+ * agree with the bars. (The block-selection outline is handled separately in
+ * {@code GameRendererBlockOutlineMixin} — vanilla can't gate it per-gamemode on its own.)</p>
  *
  * <p>Everything is scoped to those render methods and a no-op unless
  * {@link SpectatorHudState#spectating()}, so this only affects <em>rendering</em>, never the real
@@ -39,14 +44,16 @@ public abstract class HudSurvivalUnlockMixin {
             at = @At(value = "INVOKE",
                     target = "Lnet/minecraft/client/multiplayer/MultiPlayerGameMode;getPlayerMode()Lnet/minecraft/world/level/GameType;"))
     private GameType controlswap$renderAsBody(MultiPlayerGameMode mode) {
-        return SpectatorHudState.spectating() ? GameType.SURVIVAL : mode.getPlayerMode();
+        return SpectatorHudState.spectating() ? SpectatorHudState.driverGameMode() : mode.getPlayerMode();
     }
 
     @Redirect(method = "extractHotbarAndDecorations",
             at = @At(value = "INVOKE",
                     target = "Lnet/minecraft/client/multiplayer/MultiPlayerGameMode;canHurtPlayer()Z"))
     private boolean controlswap$showHealthRows(MultiPlayerGameMode mode) {
-        return SpectatorHudState.spectating() || mode.canHurtPlayer();
+        // Health/food/armor rows follow the body's gamemode: shown for survival/adventure, hidden for
+        // creative/spectator. (Vanilla canHurtPlayer() == localPlayerMode.isSurvival().)
+        return SpectatorHudState.spectating() ? SpectatorHudState.driverGameMode().isSurvival() : mode.canHurtPlayer();
     }
 
     /**
@@ -59,7 +66,8 @@ public abstract class HudSurvivalUnlockMixin {
             at = @At(value = "INVOKE",
                     target = "Lnet/minecraft/client/multiplayer/MultiPlayerGameMode;getPlayerMode()Lnet/minecraft/world/level/GameType;"))
     private GameType controlswap$crosshairAsBody(MultiPlayerGameMode mode) {
-        return SpectatorHudState.spectating() ? GameType.SURVIVAL : mode.getPlayerMode();
+        // As the body's gamemode: crosshair for survival/creative/adventure, none for a spectator body.
+        return SpectatorHudState.spectating() ? SpectatorHudState.driverGameMode() : mode.getPlayerMode();
     }
 
     /**
@@ -74,7 +82,9 @@ public abstract class HudSurvivalUnlockMixin {
             at = @At(value = "INVOKE",
                     target = "Lnet/minecraft/client/multiplayer/MultiPlayerGameMode;hasExperience()Z"))
     private boolean controlswap$xpBarAsBody(MultiPlayerGameMode mode) {
-        return SpectatorHudState.spectating() || mode.hasExperience();
+        // XP bar follows the body's gamemode: survival/adventure only, hidden for creative/spectator.
+        // (Vanilla hasExperience() == localPlayerMode.isSurvival().)
+        return SpectatorHudState.spectating() ? SpectatorHudState.driverGameMode().isSurvival() : mode.hasExperience();
     }
 
     /**

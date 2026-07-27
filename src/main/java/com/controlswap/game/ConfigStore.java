@@ -5,6 +5,7 @@ import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import net.minecraft.ChatFormatting;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.storage.LevelResource;
 
 import java.io.IOException;
@@ -19,8 +20,10 @@ import java.util.UUID;
 
 /**
  * Persists group definitions and settings to a JSON file in the world folder.
- * Live game state (timers, who's driving) is intentionally not persisted —
- * restarting the server leaves the groups defined but stopped.
+ * Live game state (running flag, remaining timer, body state, shared inventory)
+ * lives in {@link BodyStore}'s NBT file instead — a game running at shutdown is
+ * restored suspended and resumes when the first member logs on. Who exactly was
+ * driving is deliberately not persisted: the first member back takes the wheel.
  *
  * We use a plain JSON file rather than the SavedData API because that API's
  * serialization shape changes frequently between Minecraft versions. The swap
@@ -37,6 +40,8 @@ public class ConfigStore {
         // fall back to the top-level defaults on load (migration).
         public Integer periodTicks;
         public Boolean spectatorBlindness;
+        // The team's gamemode (what the driver plays in). Null in older configs -> SURVIVAL.
+        public String gamemode;
         public List<String> order = new ArrayList<>();
         public List<String> benched = new ArrayList<>();
         // Legacy key (pre-rename). Read for migration only; never written back.
@@ -46,6 +51,8 @@ public class ConfigStore {
     public static class SaveData {
         public int periodTicks = 600;
         public boolean spectatorBlindness = false;
+        // Boxed so a config written before this key existed loads as the default (true) rather than false.
+        public Boolean treatTeamAsPlayer;
         public List<GroupData> groups = new ArrayList<>();
         // UUID string → last-seen player name, so offline members still show real names.
         public Map<String, String> names = new LinkedHashMap<>();
@@ -56,6 +63,7 @@ public class ConfigStore {
         public final Map<String, Group> groups = new LinkedHashMap<>();
         public int periodTicks = 600;
         public boolean spectatorBlindness = false;
+        public boolean treatTeamAsPlayer = true;
         public final Map<UUID, String> names = new LinkedHashMap<>();
     }
 
@@ -72,6 +80,7 @@ public class ConfigStore {
             if (data == null) return state;
             state.periodTicks = data.periodTicks;
             state.spectatorBlindness = data.spectatorBlindness;
+            state.treatTeamAsPlayer = data.treatTeamAsPlayer == null || data.treatTeamAsPlayer; // default on
             if (data.groups != null) {
                 for (GroupData gd : data.groups) {
                     ChatFormatting c = gd.color == null ? ChatFormatting.WHITE : Group.colorByName(gd.color);
@@ -79,6 +88,12 @@ public class ConfigStore {
                     // Per-team settings fall back to the top-level defaults for older configs.
                     g.periodTicks = Math.max(20, gd.periodTicks != null ? gd.periodTicks : data.periodTicks);
                     g.spectatorBlindness = gd.spectatorBlindness != null ? gd.spectatorBlindness : data.spectatorBlindness;
+                    if (gd.gamemode != null) {
+                        try {
+                            g.gamemode = GameType.valueOf(gd.gamemode.toUpperCase(Locale.ROOT));
+                        } catch (IllegalArgumentException ignored) {
+                        }
+                    }
                     for (String s : gd.order) {
                         try {
                             g.order.add(UUID.fromString(s));
@@ -113,16 +128,18 @@ public class ConfigStore {
     }
 
     public static void save(MinecraftServer server, Map<String, Group> groups, int periodTicks,
-                            boolean blindness, Map<UUID, String> nameCache) {
+                            boolean blindness, boolean treatTeamAsPlayer, Map<UUID, String> nameCache) {
         SaveData data = new SaveData();
         data.periodTicks = periodTicks;
         data.spectatorBlindness = blindness;
+        data.treatTeamAsPlayer = treatTeamAsPlayer;
         for (Group g : groups.values()) {
             GroupData gd = new GroupData();
             gd.name = g.name;
             gd.color = Group.colorName(g.color);
             gd.periodTicks = g.periodTicks;
             gd.spectatorBlindness = g.spectatorBlindness;
+            gd.gamemode = g.gamemode.name().toLowerCase(Locale.ROOT);
             for (UUID u : g.order) gd.order.add(u.toString());
             for (UUID u : g.benched) gd.benched.add(u.toString());
             data.groups.add(gd);

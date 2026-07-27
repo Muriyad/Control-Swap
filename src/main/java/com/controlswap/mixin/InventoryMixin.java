@@ -95,17 +95,6 @@ public abstract class InventoryMixin implements SharedInv {
     }
 
     @Override
-    public void controlswap$keepBody() {
-        if (!controlswap$shared || controlswap$stashItems == null || controlswap$bodyItems == null) return;
-        int n = Math.min(controlswap$stashItems.size(), controlswap$bodyItems.size());
-        for (int i = 0; i < controlswap$stashItems.size(); i++) {
-            controlswap$stashItems.set(i, i < n ? controlswap$bodyItems.get(i).copy() : ItemStack.EMPTY);
-        }
-        controlswap$stashMap.clear();
-        for (var e : controlswap$bodyMap.entrySet()) controlswap$stashMap.put(e.getKey(), e.getValue().copy());
-    }
-
-    @Override
     public void controlswap$beginSaveGuard() {
         if (!controlswap$shared || controlswap$guarded) return;
         this.items = controlswap$stashItems;

@@ -8,6 +8,7 @@ import net.minecraft.world.BossEvent;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.GameType;
 import net.minecraft.world.scores.TeamColor;
 
 import java.util.ArrayList;
@@ -33,10 +34,17 @@ public class Group {
     public int timer = 0;                               // ticks remaining until the next swap
     public boolean running = false;
     public transient boolean paused = false;            // running but no eligible driver (edge-tracked, runtime only)
+    // A running game restored from disk after a server restart: suspended until the first unbenched
+    // member logs on, who takes the wheel with the persisted body state + remaining timer. Runtime only.
+    public transient boolean resuming = false;
 
     // Per-team settings (seeded from the manager defaults when the group is created).
     public int periodTicks = 600;                       // this team's turn length
     public boolean spectatorBlindness = false;          // this team's spectator-blindness toggle
+    // The TEAM's gamemode — what the live driver plays in (non-drivers are always SPECTATOR while
+    // running). When something external (/gamemode, an adventure map's command blocks) changes the
+    // driver's mode, it's recorded here so the next driver inherits it across swaps. Persisted.
+    public GameType gamemode = GameType.SURVIVAL;
     public final SharedBodyState body = new SharedBodyState();
     public final ServerBossEvent bossBar;
 
@@ -83,6 +91,14 @@ public class Group {
     // before vanilla would delete it with the player. The next swap re-seats the new driver on it
     // so the body keeps the boat/horse instead of it vanishing. Cleared once consumed. Runtime only.
     public transient Entity pendingVehicle = null;
+
+    // UUID of the vehicle the driver was riding when the server suspended a running game, captured
+    // in BodyStore. The vehicle is left in the world (a loose entity), so on restart-resume the new
+    // driver re-mounts it by UUID. Persisted in controlswap_bodies.dat, not the JSON config.
+    public transient UUID pendingVehicleId = null;
+    // Ticks left to keep retrying that re-mount: the resume teleport force-loads the chunk, but the
+    // vehicle entity can stream in a tick or two later, so we retry until it resolves. Runtime only.
+    public transient int resumeMountTicks = 0;
 
     // Spectator UUID → ticks remaining to keep re-seating them on the driver's vehicle. After a
     // dimension change / reconnect / respawn the spectator's client rebuilds its world (camera reset

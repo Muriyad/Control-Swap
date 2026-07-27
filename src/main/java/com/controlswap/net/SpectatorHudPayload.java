@@ -18,12 +18,17 @@ import net.minecraft.resources.Identifier;
  * (dimension change) — when it is, the client prefers the entity's own synced data, which
  * updates every tick. Items and equipment need no packet at all: the shared-inventory
  * mixin points the spectator's own inventory at the team body server-side.</p>
+ *
+ * <p>{@code gameMode} is the team's gamemode ({@link net.minecraft.world.level.GameType#getId()}) —
+ * the gamemode the driver is actually in. The spectator's HUD renders as that gamemode
+ * ({@code HudSurvivalUnlockMixin}) instead of always survival, so a creative body hides the
+ * hearts/hunger/XP and a spectator body shows the spectator HUD.</p>
  */
 public record SpectatorHudPayload(
         float health, float maxHealth, float absorption,
         int food, float saturation, float exhaustion, int xpLevel, float xpProgress,
         int air, int selectedSlot, int attackTicker, int itemSwapTicker,
-        float jumpScale, boolean blind
+        float jumpScale, boolean blind, int gameMode
 ) implements CustomPacketPayload {
 
     public static final Type<SpectatorHudPayload> TYPE =
@@ -47,6 +52,7 @@ public record SpectatorHudPayload(
         buf.writeVarInt(p.itemSwapTicker);
         buf.writeFloat(p.jumpScale);
         buf.writeBoolean(p.blind);
+        buf.writeVarInt(p.gameMode);
     }
 
     private static SpectatorHudPayload decode(RegistryFriendlyByteBuf buf) {
@@ -64,9 +70,10 @@ public record SpectatorHudPayload(
         int itemSwapTicker = buf.readVarInt();
         float jumpScale = buf.readFloat();
         boolean blind = buf.readBoolean();
+        int gameMode = buf.readVarInt();
         return new SpectatorHudPayload(health, maxHealth, absorption, food, saturation, exhaustion,
                 xpLevel, xpProgress, air, selectedSlot, attackTicker, itemSwapTicker,
-                jumpScale, blind);
+                jumpScale, blind, gameMode);
     }
 
     @Override

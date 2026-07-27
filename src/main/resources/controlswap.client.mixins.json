@@ -6,6 +6,7 @@
     "AbstractClientPlayerBobMixin",
     "BossHealthOverlayMixin",
     "FogRendererMixin",
+    "GameRendererBlockOutlineMixin",
     "GameRendererHandMixin",
     "HudSurvivalUnlockMixin",
     "ItemCooldownsClientMixin",

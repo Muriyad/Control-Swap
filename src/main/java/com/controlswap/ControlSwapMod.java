@@ -38,7 +38,7 @@ public class ControlSwapMod implements ModInitializer {
         });
 
         ServerLifecycleEvents.SERVER_STOPPING.register(server -> {
-            if (manager != null) manager.stopAll();
+            if (manager != null) manager.onServerStopping(); // stop games, then persist the shared inventories
         });
 
         ServerTickEvents.END_SERVER_TICK.register(server -> {

@@ -6,6 +6,7 @@ import net.fabricmc.api.Environment;
 import net.minecraft.client.Minecraft;
 import net.minecraft.world.entity.PlayerRideableJumping;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.level.GameType;
 
 /** Holds the most recent driver snapshot received from the server. */
 @Environment(EnvType.CLIENT)
@@ -36,6 +37,20 @@ public final class SpectatorHudState {
     public static boolean spectating() {
         Minecraft mc = Minecraft.getInstance();
         return mc.player != null && mc.player.isSpectator() && current() != null;
+    }
+
+    /**
+     * The team's gamemode — the one the driver is actually in — for the current snapshot, defaulting
+     * to SURVIVAL when none is live. The spectator HUD renders as this gamemode instead of always
+     * survival ({@code HudSurvivalUnlockMixin}): a creative body hides hearts/hunger/XP, a spectator
+     * body shows the (empty) spectator HUD, survival/adventure keep the full HUD. Also drives the
+     * block-selection outline ({@code GameRendererBlockOutlineMixin}).
+     */
+    public static GameType driverGameMode() {
+        SpectatorHudPayload p = current();
+        if (p == null) return GameType.SURVIVAL;
+        GameType mode = GameType.byId(p.gameMode());
+        return mode != null ? mode : GameType.SURVIVAL;
     }
 
     /** True when the local player is an active Control Swap spectator whose driver flagged blindness. */

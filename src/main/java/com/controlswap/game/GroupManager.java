@@ -49,6 +49,7 @@ import java.util.EnumMap;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -67,6 +68,15 @@ public class GroupManager {
     // Each running group uses its OWN Group.periodTicks / Group.spectatorBlindness.
     private int defaultPeriodTicks = 600;
     private boolean defaultBlindness = false;
+    // Adventure-map mode: when true, entity selectors (@a/@e/@p/@s/…) treat each running team as a
+    // single "player" by collapsing every team member onto that team's live driver (the shared body)
+    // and dropping the hidden spectators. Map logic then targets the body, never the individuals.
+    private boolean treatTeamAsPlayer = true;
+
+    // Guards the ServerPlayerMixin setGameMode hook: true while WE are setting a member's gamemode
+    // (rotation bookkeeping), so only EXTERNAL changes (/gamemode, map command blocks) are recorded
+    // as the team's gamemode.
+    private boolean applyingGameMode = false;
     private int hudTick = 0; // throttles spectator-HUD packets
 
     // Guards against re-entrant respawn propagation: setting one member's respawn point
@@ -128,6 +138,45 @@ public class GroupManager {
         save();
     }
 
+    public boolean treatTeamAsPlayer() {
+        return treatTeamAsPlayer;
+    }
+
+    public void setTreatTeamAsPlayer(boolean value) {
+        treatTeamAsPlayer = value;
+        save();
+    }
+
+    // ------------------------------------------------------------- team gamemode
+    /**
+     * Set a member's gamemode as rotation bookkeeping (driver in, spectator out, stop restore),
+     * guarded so the {@code ServerPlayerMixin} hook doesn't mistake it for an external change.
+     */
+    private void setMode(ServerPlayer p, GameType mode) {
+        applyingGameMode = true;
+        try {
+            p.setGameMode(mode);
+        } finally {
+            applyingGameMode = false;
+        }
+    }
+
+    /**
+     * A gamemode change that did NOT come from the mod itself. If it landed on a running team's
+     * live driver, it IS the team's gamemode now (an adventure map putting the body in adventure
+     * mode, an admin /gamemode, …): record it so every later driver inherits it across swaps, and
+     * persist it with the team. Changes to spectating members are ignored — enforce() re-asserts
+     * SPECTATOR on them next tick anyway.
+     */
+    public void onGameModeChange(ServerPlayer p, GameType mode) {
+        if (applyingGameMode) return;
+        Group g = groupOf(p.getUUID());
+        if (g == null || !g.running || !p.getUUID().equals(g.currentDriver())) return;
+        if (g.gamemode == mode) return;
+        g.gamemode = mode;
+        save();
+    }
+
     /**
      * Bench or un-bench a member from the rotation. A benched member stays on the team and stays a
      * spectator but is never chosen as driver — for AFK players. Returns false if not on any team.
@@ -136,6 +185,7 @@ public class GroupManager {
     public boolean setBenched(ServerPlayer p, boolean bench) {
         Group g = groupOf(p.getUUID());
         if (g == null) return false;
+        if (g.benched.contains(p.getUUID()) == bench) return true; // already in that state — idempotent
         if (bench) g.benched.add(p.getUUID());
         else g.benched.remove(p.getUUID());
         save();
@@ -152,13 +202,53 @@ public class GroupManager {
         groups.putAll(state.groups);
         defaultPeriodTicks = state.periodTicks;
         defaultBlindness = state.spectatorBlindness;
+        treatTeamAsPlayer = state.treatTeamAsPlayer;
         nameCache.clear();
         nameCache.putAll(state.names);
         for (Group g : groups.values()) ensureScoreboardTeam(g); // (re)create the colored scoreboard teams
+        BodyStore.load(server, groups); // restore each team's persisted shared inventory
     }
 
     public void save() {
-        ConfigStore.save(server, groups, defaultPeriodTicks, defaultBlindness, nameCache);
+        ConfigStore.save(server, groups, defaultPeriodTicks, defaultBlindness, treatTeamAsPlayer, nameCache);
+        BodyStore.save(server, groups); // the shared inventory is team data — persist it alongside the config
+    }
+
+    /**
+     * The server is saving (vanilla autosave / {@code /save-all} / shutdown, via
+     * {@code MinecraftServerMixin}). Snapshot each live driver so the persisted body state is current
+     * — not last-swap-stale — then write the bodies file. A running game persisted here comes back
+     * suspended on the next launch and resumes with the first member to log on ({@link #resumeGame}),
+     * keeping the remaining timer. This is the sole crash-safety / periodic persistence path (it
+     * rides vanilla's own save cadence — no separate timer). Groups already suspended are saved as-is.
+     */
+    public void onWorldSave() {
+        for (Group g : groups.values()) {
+            if (!g.running || g.resuming) continue;
+            ServerPlayer driver = server.getPlayerList().getPlayer(g.currentDriver());
+            if (driver != null && driver.isAlive()) snapshotBody(g, driver);
+        }
+        BodyStore.save(server, groups);
+    }
+
+    /**
+     * Graceful shutdown: SUSPEND rather than stop — same snapshot-and-save as {@link #onWorldSave},
+     * kept as its own hook because {@code SERVER_STOPPING} fires before the final vanilla save while
+     * every member is still connected (so the driver's vehicle UUID is still capturable).
+     */
+    public void onServerStopping() {
+        onWorldSave();
+    }
+
+    /**
+     * Capture the live driver's body state for persistence, plus the UUID of any vehicle they're
+     * riding. The vehicle stays in the world as a loose entity (the disconnect hook dismounts them),
+     * so {@link #resumeGame} re-mounts the new driver on it by UUID after a restart.
+     */
+    private void snapshotBody(Group g, ServerPlayer driver) {
+        g.body.captureFrom(driver);
+        Entity vehicle = driver.getVehicle();
+        g.pendingVehicleId = (vehicle != null && !vehicle.isRemoved()) ? vehicle.getUUID() : null;
     }
 
     // ----------------------------------------------------------- group management
@@ -176,6 +266,13 @@ public class GroupManager {
         Group g = groups.remove(name.toLowerCase(Locale.ROOT));
         if (g == null) return false;
         stop(g);
+        // The team is gone: hand every online member their own inventory back and drop the shared body.
+        for (UUID u : g.order) {
+            ServerPlayer p = server.getPlayerList().getPlayer(u);
+            if (p != null) ((SharedInv) p.getInventory()).controlswap$unshare();
+        }
+        g.bodyItems = null;
+        g.bodyMap = null;
         deleteScoreboardTeam(g);
         save();
         return true;
@@ -186,28 +283,39 @@ public class GroupManager {
         return null;
     }
 
-    public void addPlayer(Group g, UUID player) {
+    /** Add a player to the team. Returns false (no-op) if they're already on it — idempotent. */
+    public boolean addPlayer(Group g, UUID player) {
         Group old = groupOf(player);
+        if (old == g) return false; // already on this team
         if (old != null) old.order.remove(player);
-        if (!g.order.contains(player)) g.order.add(player);
+        g.order.add(player);
         save();
         // Color the player by their (new) team immediately — nametag/chat via the scoreboard team,
         // and the tab entry — so team membership is visible as soon as they're added, not just at start.
         ServerPlayer p = server.getPlayerList().getPlayer(player);
         rememberName(p); // cache the name so they show properly even after logging off
+        // If they were sharing a different team's body, hand their own inventory back before adopting
+        // this team's — otherwise the ensureShared below would leave them pointed at the old body.
+        if (p != null && old != null) ((SharedInv) p.getInventory()).controlswap$unshare();
         addToScoreboardTeam(g, p); // also moves them off any previous team
         refreshTabFor(p);
+        // A team that already has a shared inventory pulls the new member in immediately (their own
+        // inventory is stashed until they leave), so membership means sharing the body even off-game.
+        if (p != null) ensureShared(g, p);
+        return true;
     }
 
-    public void removePlayer(UUID player) {
+    /** Remove a player from their team. Returns false (no-op) if they weren't on one — idempotent. */
+    public boolean removePlayer(UUID player) {
         Group g = groupOf(player);
-        if (g != null) {
-            g.order.remove(player);
-            save();
-            ServerPlayer p = server.getPlayerList().getPlayer(player);
-            removeFromScoreboardTeam(p);
-            refreshTabFor(p); // reset name/order to vanilla
-        }
+        if (g == null) return false;
+        g.order.remove(player);
+        save();
+        ServerPlayer p = server.getPlayerList().getPlayer(player);
+        if (p != null) ((SharedInv) p.getInventory()).controlswap$unshare(); // hand back their own inventory
+        removeFromScoreboardTeam(p);
+        refreshTabFor(p); // reset name/order to vanilla
+        return true;
     }
 
     /** On (re)connect, re-apply the player's team color + tab entry (scoreboard membership may be stale). */
@@ -217,6 +325,13 @@ public class GroupManager {
         if (g != null) {
             addToScoreboardTeam(g, p);
             refreshTabFor(p);
+            ensureShared(g, p); // rebind to the team's shared inventory (persists across restarts, on or off game)
+            // A game suspended by a server restart resumes with the FIRST unbenched member to log
+            // on as its driver, keeping the timer that was remaining at shutdown.
+            if (g.running && g.resuming && !g.benched.contains(p.getUUID())) {
+                resumeGame(g, p);
+                return;
+            }
             // A reconnecting non-driver returns as a fresh client; if the driver is riding, re-seat
             // them on it for a window so the body shows up mounted once it streams in (enforce). The
             // camera itself re-attaches via the per-tick re-assert in enforce.
@@ -237,21 +352,26 @@ public class GroupManager {
     }
 
     public void start(Group g) {
+        if (g.running) return; // already running (incl. suspended-resuming) — idempotent no-op
         if (g.order.isEmpty()) return;
         ServerPlayer driver = firstOnlineFrom(g, 0);
         if (driver == null) return;
 
         g.running = true;
         g.paused = false;
+        g.resuming = false; // an explicit start overrides a pending restart-resume
         g.lastCooldownSig = -1L; // force an initial cooldown sync to every member this session
         g.currentIndex = g.order.indexOf(driver.getUUID());
-        seedBody(g, driver);        // the starting body is a copy of the first driver's inventory
+        // The team's shared inventory persists across stop/restart. Seed it from the first driver
+        // only the first time the team is ever started; afterwards the existing (already-shared)
+        // inventory is resumed as-is.
+        if (g.bodyItems == null || g.bodyMap == null) seedBody(g, driver);
         g.body.captureFrom(driver); // non-inventory body state (health/food/xp/effects/pos/ender chest)
 
         for (UUID u : g.order) {
             ServerPlayer p = server.getPlayerList().getPlayer(u);
             if (p == null) continue;
-            p.setGameMode(p == driver ? GameType.SURVIVAL : GameType.SPECTATOR);
+            setMode(p, p == driver ? g.gamemode : GameType.SPECTATOR);
             shareMember(g, p);      // point everyone at the shared body inventory
             g.bossBar.addPlayer(p);
         }
@@ -265,30 +385,78 @@ public class GroupManager {
     }
 
     public void stop(Group g) {
+        if (!g.running && !g.resuming) return; // already stopped — idempotent no-op
         g.running = false;
-        UUID driverId = g.currentDriver();
+        g.resuming = false; // an admin stop also cancels a pending restart-resume
         for (UUID u : g.order) {
             ServerPlayer p = server.getPlayerList().getPlayer(u);
             if (p == null) continue;
-            p.closeContainer(); // return any cursor-held item before we swap storage out
-            SharedInv sh = (SharedInv) p.getInventory();
-            // The current driver walks away with the body; everyone else gets their own
-            // inventory back (the stash captured when the game started).
-            if (u.equals(driverId)) sh.controlswap$keepBody();
-            sh.controlswap$unshare();
+            p.closeContainer(); // return any cursor-held item to the shared inventory
             p.setCamera(p);
-            p.setGameMode(GameType.SURVIVAL);
+            setMode(p, g.gamemode); // the whole team plays in the team's gamemode while stopped
             p.containerMenu.broadcastFullState();
         }
+        // The team's shared inventory is NOT torn down here. Members stay bound to it while stopped —
+        // it is the team's one continuous inventory, kept shared and persisted until the team is
+        // deleted or a member is removed. Only the running-only presentation is cleared below.
         // Clear the bar from everyone who can currently see it — including any player who was
         // removed from the team mid-game (they'd no longer be in g.order above, so iterate the
         // bar's own player set).
         for (ServerPlayer viewer : new ArrayList<>(g.bossBar.getPlayers())) g.bossBar.removePlayer(viewer);
         ensureScoreboardTeam(g); // no longer running: restore vanilla ALWAYS nametag visibility
         refreshTab(g); // g.running is already false above, so this resets tab names/order to vanilla
-        g.bodyItems = null;
-        g.bodyMap = null;
         g.bossBar.setVisible(false);
+        save(); // persist the shared inventory (and the stopped state)
+    }
+
+    /**
+     * First unbenched member to log on after a restart suspended a running game: they take the
+     * wheel with the persisted body state (health/food/xp/effects/position — the body exactly as it
+     * was) and the swap timer that was remaining at shutdown. Members joining later come in as
+     * spectators through the normal enforce/lockSpectators path.
+     */
+    private void resumeGame(Group g, ServerPlayer driver) {
+        g.resuming = false;
+        g.paused = false;
+        g.lastCooldownSig = -1L;
+        g.currentIndex = Math.max(0, g.order.indexOf(driver.getUUID()));
+        if (g.bodyItems == null || g.bodyMap == null) seedBody(g, driver); // no saved inventory — degrade to a fresh seed
+        ensureShared(g, driver);
+        setMode(driver, g.gamemode);
+        if (g.body.initialized) {
+            g.body.applyTo(driver, server); // teleports to the saved dim/pos (loading the vehicle's chunk)
+        } else {
+            g.body.captureFrom(driver); // save predates body-state persistence — seed from this member
+        }
+        remountResumed(g, driver);
+        lockSpectators(g, driver);
+        broadcast(g, Component.literal("Game resumed. Driver: " + name(driver)).withStyle(ChatFormatting.GREEN));
+    }
+
+    /**
+     * Re-seat the resuming driver on the vehicle they (the team) were riding at shutdown. The body
+     * was just teleported to its saved position, force-loading the chunk — but the vehicle entity can
+     * stream in a tick or two behind, so open a retry window and attempt now; {@link #tryRemount} is
+     * re-run each tick until it resolves (or the window lapses and we give up).
+     */
+    private void remountResumed(Group g, ServerPlayer driver) {
+        if (g.pendingVehicleId == null) return;
+        g.resumeMountTicks = RESEAT_TICKS;
+        tryRemount(g, driver);
+    }
+
+    /** One attempt to seat {@code driver} on the pending vehicle; clears the pending state on success. */
+    private void tryRemount(Group g, ServerPlayer driver) {
+        if (g.pendingVehicleId == null) return;
+        Entity vehicle = ((ServerLevel) driver.level()).getEntityInAnyDimension(g.pendingVehicleId);
+        if (vehicle == null || vehicle.isRemoved()) return; // not streamed in yet — tick will retry
+        if (!vehicle.equals(driver.getVehicle())) {
+            if (driver.isPassenger()) driver.stopRiding();
+            driver.startRiding(vehicle, true, true);
+        }
+        g.lastVehicleId = vehicle.getId(); // seed enforce's change-detection so it re-seats spectators
+        g.pendingVehicleId = null;
+        g.resumeMountTicks = 0;
     }
 
     // ------------------------------------------------------------------ main tick
@@ -296,6 +464,10 @@ public class GroupManager {
         hudTick++;
         for (Group g : groups.values()) {
             if (!g.running) continue;
+            // Suspended by a server restart: nothing to tick until the first unbenched member logs
+            // on and takes the wheel (onPlayerJoin -> resumeGame). Skipping also keeps the paused/
+            // swap machinery from clobbering the restored timer while nobody is online.
+            if (g.resuming) continue;
 
             ServerPlayer driver = server.getPlayerList().getPlayer(g.currentDriver());
             if (driver == null || g.benched.contains(g.currentDriver())) {
@@ -314,6 +486,14 @@ public class GroupManager {
                     swap(g);
                     continue;
                 }
+            }
+
+            // Restart-resume: keep trying to re-seat the driver on the persisted vehicle until it
+            // streams in or the window lapses.
+            if (g.pendingVehicleId != null && g.resumeMountTicks > 0) {
+                g.resumeMountTicks--;
+                tryRemount(g, driver);
+                if (g.resumeMountTicks == 0) g.pendingVehicleId = null; // gave up — vehicle gone
             }
 
             enforce(g, driver);
@@ -469,7 +649,7 @@ public class GroupManager {
             // click through.
             if (awaitingRespawn(p)) continue;
 
-            if (!p.isSpectator()) p.setGameMode(GameType.SPECTATOR);
+            if (!p.isSpectator()) setMode(p, GameType.SPECTATOR);
             ensureShared(g, p); // (re)bind newly-joined / respawned spectators to the body
 
             // Co-locate the spectator's body on the driver so the server streams the chunks
@@ -683,7 +863,7 @@ public class GroupManager {
                 driver.getAirSupply(), slot,
                 g.replayAttackTicker, g.replaySwapTicker,
                 g.jumpRidingScale,
-                g.spectatorBlindness);
+                g.spectatorBlindness, driver.gameMode.getGameModeForPlayer().getId());
         ServerPlayNetworking.send(spectator, payload);
     }
 
@@ -722,7 +902,7 @@ public class GroupManager {
             // leave their gamemode alone — onPlayerRespawn puts them in spectator on respawn.
             if (old.isAlive()) {
                 g.body.captureFrom(old);   // non-inventory state; the inventory is already shared
-                old.setGameMode(GameType.SPECTATOR); // old keeps viewing the shared body, now read-only
+                setMode(old, GameType.SPECTATOR); // old keeps viewing the shared body, now read-only
             }
         }
         // A driver who logged out while riding left their vehicle behind (PlayerListMixin kept it
@@ -731,7 +911,7 @@ public class GroupManager {
         g.pendingVehicle = null;
 
         g.currentIndex = g.order.indexOf(next.getUUID());
-        next.setGameMode(GameType.SURVIVAL); // now drives the same shared body inventory
+        setMode(next, g.gamemode); // now drives the same shared body inventory, in the TEAM's gamemode
         ensureShared(g, next);
         boolean riding = vehicle != null && !vehicle.isRemoved();
         // When remounting, don't teleport the new driver to the body spot — mounting the
@@ -880,11 +1060,19 @@ public class GroupManager {
     }
 
     private void lockSpectators(Group g, ServerPlayer driver) {
+        // The incoming driver may still be camera-locked onto the PREVIOUS driver from their stint as
+        // a spectator (nothing reset it). For a non-spectator gamemode the client quietly drops the
+        // lock when leaving spectator, but a SPECTATOR-gamemode team keeps it: the new driver would
+        // stay watching the old driver (who is now locked back onto them) — a camera loop that reads
+        // as the new driver jittering in place while the old one flies free. Re-point the driver's
+        // camera at themselves so they control their own view. Free for non-spectator teams (no-op
+        // when the camera is already self).
+        driver.setCamera(driver);
         for (UUID u : g.order) {
             if (u.equals(driver.getUUID())) continue;
             ServerPlayer p = server.getPlayerList().getPlayer(u);
             if (p == null) continue;
-            if (!p.isSpectator()) p.setGameMode(GameType.SPECTATOR);
+            if (!p.isSpectator()) setMode(p, GameType.SPECTATOR);
             p.setCamera(driver);
             if (driver.isPassenger()) {
                 p.connection.send(new ClientboundSetPassengersPacket(driver.getVehicle()));
@@ -904,6 +1092,9 @@ public class GroupManager {
         Group g = groupOf(p.getUUID());
         if (g == null || !g.running) return;
         if (!p.getUUID().equals(g.currentDriver())) return; // only the live body holds the vehicle
+        // Snapshot the body as they leave: the swap this triggers (or a later restart-resume) hands
+        // off their latest progress instead of the stale turn-start capture.
+        if (p.isAlive()) g.body.captureFrom(p);
         Entity vehicle = p.getVehicle();
         if (vehicle == null || vehicle.isRemoved()) return;
         p.stopRiding();          // detach so vanilla's "remove player mount" branch is skipped
@@ -933,7 +1124,7 @@ public class GroupManager {
             // The respawned driver is the live body again. Respawn rebuilds the player
             // entity (fresh inventory object), so re-seed the body from whatever vanilla
             // left them (keepInventory on -> kept items; off -> empty) and re-bind everyone.
-            p.setGameMode(GameType.SURVIVAL);
+            setMode(p, g.gamemode);
             seedBody(g, p);
             g.body.captureFrom(p);
             for (UUID u : g.order) {
@@ -942,7 +1133,7 @@ public class GroupManager {
             }
             lockSpectators(g, p);
         } else {
-            p.setGameMode(GameType.SPECTATOR);
+            setMode(p, GameType.SPECTATOR);
             shareMember(g, p); // fresh post-respawn inventory object -> rebind to the body
             // Respawn rebuilds the client (camera reset to self); the per-tick camera re-assert in
             // enforce snaps the view back, and this window re-seats them if the driver is riding.
@@ -999,6 +1190,166 @@ public class GroupManager {
      */
     private static boolean awaitingRespawn(ServerPlayer p) {
         return p != null && !p.isAlive();
+    }
+
+    // ---------------------------------------------------------- team-as-player selectors
+    // With treatTeamAsPlayer on, EntityArgument resolutions treat each running team as one "player".
+    // How depends on the COMMAND (resolved from the CommandContext in EntityArgumentMixin, which is
+    // why these take a command name):
+    //   COLLAPSE (default: give/tp/effect/kill/…) — every member, and the team name, resolve to the
+    //             team's live driver (= the shared body); hidden spectators drop out.
+    //   EXPAND   (title/tellraw/playsound/particle/stopsound) — a member or the team name resolves to
+    //             ALL online members, so client-side feedback reaches spectators too, not just the body.
+    //   SUPPRESS (kick/msg/tell/w/spectate + Control Swap's own commands) — no remap; target the real
+    //             individual(s) a selector names. Team names do not resolve for these.
+    // Non-members and members of stopped teams always resolve to themselves (vanilla).
+
+    private enum Mode { COLLAPSE, EXPAND, SUPPRESS }
+
+    // Commands that must keep targeting the real individual (never the team-collapsed driver).
+    private static final Set<String> SUPPRESS_COMMANDS =
+            Set.of("kick", "msg", "tell", "w", "teammsg", "spectate", "controlswap");
+    // Display/feedback commands whose targets should be EVERY member (spectators are camera-locked but
+    // titles/chat/sounds/particles render per-client, so collapsing to the driver would skip them).
+    private static final Set<String> EXPAND_COMMANDS =
+            Set.of("title", "tellraw", "playsound", "particle", "stopsound");
+
+    private static Mode modeFor(String command) {
+        if (command == null) return Mode.COLLAPSE;
+        if (SUPPRESS_COMMANDS.contains(command)) return Mode.SUPPRESS;
+        if (EXPAND_COMMANDS.contains(command)) return Mode.EXPAND;
+        return Mode.COLLAPSE;
+    }
+
+    private ServerPlayer driverOf(Group g) {
+        return server.getPlayerList().getPlayer(g.currentDriver());
+    }
+
+    /**
+     * True for a non-driver member of a RUNNING team — a camera-locked spectator that is not an
+     * independently addressable player. {@code EntitySelectorMixin} drops these from the selector
+     * candidate pool (before sort/limit/random), so a team is one candidate (its driver = the body):
+     * {@code @a}/{@code @e}/{@code @r}/{@code /execute as @a}/{@code /team … @a} see one player per
+     * team, and a random pick can't land on the same team twice. They stay reachable by NAME (that
+     * path skips the pool and collapses to the driver via {@link #resolveSinglePlayer}).
+     */
+    public boolean isNonDriverMember(Entity e) {
+        if (!(e instanceof ServerPlayer p)) return false;
+        Group g = groupOf(p.getUUID());
+        return g != null && g.running && !p.getUUID().equals(g.currentDriver());
+    }
+
+    private List<ServerPlayer> onlineMembers(Group g) {
+        List<ServerPlayer> list = new ArrayList<>();
+        for (UUID u : g.order) {
+            ServerPlayer p = server.getPlayerList().getPlayer(u);
+            if (p != null) list.add(p);
+        }
+        return list;
+    }
+
+    /** The running team with this exact name whose driver is online, or null. */
+    private Group runningTeamByName(String name) {
+        if (name == null) return null;
+        Group g = group(name);
+        return (g != null && g.running && driverOf(g) != null) ? g : null;
+    }
+
+    /**
+     * Resolve a bare team NAME used as a target ({@code /give <team> …}). Returns the players it maps
+     * to (driver for COLLAPSE, all members for EXPAND), or null if the name isn't a running team or the
+     * command suppresses remapping. Called at the getter HEAD so it lands before the empty-result throw.
+     */
+    public List<ServerPlayer> teamNameTargets(String name, String command) {
+        if (!treatTeamAsPlayer) return null;
+        Mode mode = modeFor(command);
+        if (mode == Mode.SUPPRESS) return null;
+        Group g = runningTeamByName(name);
+        if (g == null) return null;
+        return mode == Mode.EXPAND ? onlineMembers(g) : List.of(driverOf(g));
+    }
+
+    /** Post-process a resolved player list: collapse members to the driver, or expand to all members. */
+    public List<ServerPlayer> resolvePlayers(List<ServerPlayer> raw, String command) {
+        if (!treatTeamAsPlayer) return raw;
+        Mode mode = modeFor(command);
+        if (mode == Mode.SUPPRESS || raw.isEmpty()) return raw;
+        LinkedHashSet<ServerPlayer> out = new LinkedHashSet<>();
+        for (ServerPlayer p : raw) {
+            Group g = groupOf(p.getUUID());
+            if (g == null || !g.running) {
+                out.add(p); // non-member / stopped team — vanilla
+            } else if (mode == Mode.EXPAND) {
+                out.addAll(onlineMembers(g));
+            } else {
+                ServerPlayer body = driverOf(g);
+                if (body != null) out.add(body);
+            }
+        }
+        return new ArrayList<>(out);
+    }
+
+    /** Post-process a resolved entity list: player members collapse/expand; other entities pass through. */
+    public List<Entity> resolveEntities(List<? extends Entity> raw, String command) {
+        if (!treatTeamAsPlayer) return new ArrayList<>(raw);
+        Mode mode = modeFor(command);
+        if (mode == Mode.SUPPRESS) return new ArrayList<>(raw);
+        LinkedHashSet<Entity> out = new LinkedHashSet<>();
+        for (Entity e : raw) {
+            if (e instanceof ServerPlayer p) {
+                Group g = groupOf(p.getUUID());
+                if (g != null && g.running) {
+                    if (mode == Mode.EXPAND) out.addAll(onlineMembers(g));
+                    else { ServerPlayer body = driverOf(g); if (body != null) out.add(body); }
+                    continue;
+                }
+            }
+            out.add(e);
+        }
+        return new ArrayList<>(out);
+    }
+
+    /** Single-player resolution: a running-team member collapses to the driver (EXPAND is multi-only). */
+    public ServerPlayer resolveSinglePlayer(ServerPlayer raw, String command) {
+        if (!treatTeamAsPlayer || raw == null || modeFor(command) == Mode.SUPPRESS) return raw;
+        Group g = groupOf(raw.getUUID());
+        if (g == null || !g.running) return raw;
+        ServerPlayer body = driverOf(g);
+        return body != null ? body : raw;
+    }
+
+    /** Single-entity resolution: only players get collapsed onto their team's driver. */
+    public Entity resolveSingleEntity(Entity raw, String command) {
+        return raw instanceof ServerPlayer p ? resolveSinglePlayer(p, command) : raw;
+    }
+
+    /** The team's live driver for a single-target team name ({@code /spectate <team>}), or null. */
+    public ServerPlayer teamNameSingle(String name, String command) {
+        List<ServerPlayer> targets = teamNameTargets(name, command);
+        return (targets == null || targets.isEmpty()) ? null : targets.get(0);
+    }
+
+    // -------- autofill (EntityArgumentMixin.listSuggestions post-processes the real Suggestions) ----
+    /** Whether a command's entity/player autofill should hide running-team members and offer team names. */
+    public boolean suggestTeams(String command) {
+        return treatTeamAsPlayer && modeFor(command) != Mode.SUPPRESS;
+    }
+
+    /** True if this online-player name belongs to a member of a running team (hide it from autofill). */
+    public boolean isRunningTeamMemberName(String name) {
+        ServerPlayer p = server.getPlayerList().getPlayerByName(name);
+        if (p == null) return false;
+        Group g = groupOf(p.getUUID());
+        return g != null && g.running;
+    }
+
+    /** Names of running teams whose driver is online, to offer as autofill targets. */
+    public List<String> runningTeamNames() {
+        List<String> names = new ArrayList<>();
+        for (Group g : groups.values()) {
+            if (g.running && driverOf(g) != null) names.add(g.name);
+        }
+        return names;
     }
 
     private void updateBossBar(Group g, ServerPlayer driver, boolean driverRespawning) {

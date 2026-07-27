@@ -13,6 +13,7 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.entity.Pose;
 import net.minecraft.world.entity.Relative;
+import net.minecraft.world.entity.player.Abilities;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.food.FoodData;
 import net.minecraft.world.item.ItemCooldowns;
@@ -80,6 +81,9 @@ public class SharedBodyState {
     public boolean fallFlying = false; // elytra gliding
     public boolean swimming = false;
     public boolean sneaking = false;
+    // Creative/spectator free-flight state, carried so a swap keeps the body flying (or not) exactly
+    // as it was — see applyTo for why this must be re-asserted after the gamemode change.
+    public boolean flying = false;
 
     public ResourceKey<Level> dimension;
     public double x, y, z;
@@ -122,6 +126,7 @@ public class SharedBodyState {
         fallFlying = p.isFallFlying();
         swimming = p.isSwimming();
         sneaking = p.isShiftKeyDown();
+        flying = p.getAbilities().flying;
 
         dimension = p.level().dimension();
         x = p.getX();
@@ -203,6 +208,16 @@ public class SharedBodyState {
         p.setSwimming(swimming);
         if (fallFlying) p.startFallFlying(); else p.stopFallFlying();
         if (pose != null) p.setPose(pose);
+
+        // Carry the body's free-flight state. A swap runs the incoming driver through
+        // GameType.updatePlayerAbilities for the team's gamemode, and CREATIVE deliberately leaves
+        // `flying` untouched — so an incoming driver who was just a SPECTATOR (forced flying=true)
+        // would keep floating even when the body wasn't flying. Re-assert the captured value:
+        // survival/adventure can't fly (mayfly=false → false), a spectator driver stays flying, and a
+        // creative driver flies iff the body was. onUpdateAbilities syncs it to their client.
+        Abilities ab = p.getAbilities();
+        ab.flying = ab.mayfly && (flying || p.isSpectator());
+        p.onUpdateAbilities();
 
         p.getInventory().setChanged();
     }
