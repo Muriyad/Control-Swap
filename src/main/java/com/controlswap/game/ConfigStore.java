@@ -44,8 +44,6 @@ public class ConfigStore {
         public String gamemode;
         public List<String> order = new ArrayList<>();
         public List<String> benched = new ArrayList<>();
-        // Legacy key (pre-rename). Read for migration only; never written back.
-        public List<String> skipped;
     }
 
     public static class SaveData {
@@ -100,10 +98,8 @@ public class ConfigStore {
                         } catch (IllegalArgumentException ignored) {
                         }
                     }
-                    // Prefer the current "benched" key; fall back to the legacy "skipped" key.
-                    List<String> bench = !gd.benched.isEmpty() ? gd.benched : gd.skipped;
-                    if (bench != null) {
-                        for (String s : bench) {
+                    if (gd.benched != null) {
+                        for (String s : gd.benched) {
                             try {
                                 g.benched.add(UUID.fromString(s));
                             } catch (IllegalArgumentException ignored) {

@@ -1,5 +1,6 @@
 package com.controlswap.mixin;
 
+import com.controlswap.share.SharedEnder;
 import com.controlswap.share.SharedInv;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.level.storage.PlayerDataStorage;
@@ -20,10 +21,12 @@ public abstract class PlayerDataStorageMixin {
     @Inject(method = "save", at = @At("HEAD"))
     private void controlswap$stashForSave(Player player, CallbackInfo ci) {
         ((SharedInv) player.getInventory()).controlswap$beginSaveGuard();
+        ((SharedEnder) player.getEnderChestInventory()).controlswap$enderBeginSaveGuard();
     }
 
     @Inject(method = "save", at = @At("TAIL"))
     private void controlswap$restoreAfterSave(Player player, CallbackInfo ci) {
         ((SharedInv) player.getInventory()).controlswap$endSaveGuard();
+        ((SharedEnder) player.getEnderChestInventory()).controlswap$enderEndSaveGuard();
     }
 }

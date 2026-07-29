@@ -101,6 +101,20 @@ public final class BodyStore {
         }
         body.put("equipment", equip);
 
+        if (g.bodyEnder != null) {
+            body.putInt("enderSize", g.bodyEnder.size());
+            ListTag ender = new ListTag();
+            for (int i = 0; i < g.bodyEnder.size(); i++) {
+                ItemStack stack = g.bodyEnder.get(i);
+                if (stack.isEmpty()) continue;
+                CompoundTag entry = new CompoundTag();
+                entry.putInt("slot", i);
+                entry.put("item", ItemStack.CODEC.encodeStart(ops, stack).getOrThrow());
+                ender.add(entry);
+            }
+            body.put("enderItems", ender);
+        }
+
         // Live game state, so a running game survives a restart as a suspended one.
         body.putBoolean("running", g.running);
         body.putInt("timer", g.timer);
@@ -139,18 +153,6 @@ public final class BodyStore {
         t.putDouble("vx", s.velocity.x);
         t.putDouble("vy", s.velocity.y);
         t.putDouble("vz", s.velocity.z);
-
-        t.putInt("enderSize", s.enderChest.length);
-        ListTag ender = new ListTag();
-        for (int i = 0; i < s.enderChest.length; i++) {
-            ItemStack stack = s.enderChest[i];
-            if (stack == null || stack.isEmpty()) continue;
-            CompoundTag entry = new CompoundTag();
-            entry.putInt("slot", i);
-            entry.put("item", ItemStack.CODEC.encodeStart(ops, stack).getOrThrow());
-            ender.add(entry);
-        }
-        t.put("enderChest", ender);
 
         ListTag cooldowns = new ListTag();
         for (Map.Entry<Identifier, SharedBodyState.Cooldown> e : s.itemCooldowns.entrySet()) {
@@ -195,6 +197,12 @@ public final class BodyStore {
         }
         g.bodyMap = map;
 
+        // The shared ender chest. Absent for a team saved before ender sharing — it stays null until
+        // the next start seeds one from the driver.
+        if (body.contains("enderItems")) {
+            g.bodyEnder = decodeEnder(ops, body.getListOrEmpty("enderItems"), body.getIntOr("enderSize", 27));
+        }
+
         // A game that was running at shutdown comes back suspended: running, holding its remaining
         // timer, waiting for the first unbenched member to log on (GroupManager.resumeGame).
         if (body.getBooleanOr("running", false)) {
@@ -212,6 +220,20 @@ public final class BodyStore {
             CompoundTag state = body.getCompoundOrEmpty("state");
             if (!state.isEmpty()) decodeState(ops, g.body, state);
         }
+    }
+
+    private static NonNullList<ItemStack> decodeEnder(RegistryOps<Tag> ops, ListTag ender, int size) {
+        int slots = size <= 0 ? 27 : size; // 27 = ender chest size
+        NonNullList<ItemStack> list = NonNullList.withSize(slots, ItemStack.EMPTY);
+        for (int i = 0; i < ender.size(); i++) {
+            CompoundTag entry = ender.getCompoundOrEmpty(i);
+            int slot = entry.getIntOr("slot", -1);
+            if (slot < 0 || slot >= slots) continue;
+            Tag itemTag = entry.get("item");
+            if (itemTag == null) continue;
+            ItemStack.CODEC.parse(ops, itemTag).result().ifPresent(s -> list.set(slot, s));
+        }
+        return list;
     }
 
     private static void decodeState(RegistryOps<Tag> ops, SharedBodyState s, CompoundTag t) {
@@ -246,18 +268,6 @@ public final class BodyStore {
         s.yRot = t.getFloatOr("yRot", 0f);
         s.xRot = t.getFloatOr("xRot", 0f);
         s.velocity = new Vec3(t.getDoubleOr("vx", 0), t.getDoubleOr("vy", 0), t.getDoubleOr("vz", 0));
-
-        s.enderChest = new ItemStack[Math.max(0, t.getIntOr("enderSize", 0))];
-        java.util.Arrays.fill(s.enderChest, ItemStack.EMPTY);
-        ListTag ender = t.getListOrEmpty("enderChest");
-        for (int i = 0; i < ender.size(); i++) {
-            CompoundTag entry = ender.getCompoundOrEmpty(i);
-            int slot = entry.getIntOr("slot", -1);
-            Tag itemTag = entry.get("item");
-            if (slot < 0 || slot >= s.enderChest.length || itemTag == null) continue;
-            int at = slot;
-            ItemStack.CODEC.parse(ops, itemTag).result().ifPresent(stack -> s.enderChest[at] = stack);
-        }
 
         s.itemCooldowns.clear();
         ListTag cooldowns = t.getListOrEmpty("cooldowns");

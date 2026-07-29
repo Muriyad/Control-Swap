@@ -17,7 +17,6 @@ import net.minecraft.world.entity.player.Abilities;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.food.FoodData;
 import net.minecraft.world.item.ItemCooldowns;
-import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.phys.Vec3;
 
@@ -35,11 +34,10 @@ import java.util.Set;
 public class SharedBodyState {
     public boolean initialized = false;
 
-    // NOTE: the main inventory + equipment are NOT carried here anymore. They live in
-    // the team's shared body storage (Group.bodyItems / Group.bodyMap) so spectators can
-    // view the driver's inventory live. Only the ender chest and the non-inventory body
-    // state below are snapshotted across a swap.
-    public ItemStack[] enderChest = new ItemStack[0];
+    // NOTE: no storage is carried here. The main inventory + equipment live in the team's shared
+    // body storage (Group.bodyItems / Group.bodyMap) and the ender chest in Group.bodyEnder, all
+    // bound per member so spectators see the driver's live — a swap copies none of it. Only the
+    // non-inventory body state below is snapshotted across a swap.
 
     public float health = 20f;
     public int foodLevel = 20;
@@ -91,10 +89,6 @@ public class SharedBodyState {
     public Vec3 velocity = Vec3.ZERO;
 
     public void captureFrom(ServerPlayer p) {
-        var ec = p.getEnderChestInventory();
-        enderChest = new ItemStack[ec.getContainerSize()];
-        for (int i = 0; i < ec.getContainerSize(); i++) enderChest[i] = ec.getItem(i).copy();
-
         health = p.getHealth();
         FoodData food = p.getFoodData();
         foodLevel = food.getFoodLevel();
@@ -153,11 +147,6 @@ public class SharedBodyState {
             ServerLevel target = dimension != null ? server.getLevel(dimension) : p.level();
             if (target == null) target = p.level();
             p.teleportTo(target, x, y, z, Set.<Relative>of(), yRot, xRot, false);
-        }
-
-        var ec = p.getEnderChestInventory();
-        for (int i = 0; i < ec.getContainerSize(); i++) {
-            ec.setItem(i, (i < enderChest.length && enderChest[i] != null) ? enderChest[i].copy() : ItemStack.EMPTY);
         }
 
         p.setHealth(health);

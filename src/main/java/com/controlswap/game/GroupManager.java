@@ -6,6 +6,7 @@ import com.controlswap.net.BodyCooldownsPayload;
 import com.controlswap.net.BossFacesPayload;
 import com.controlswap.net.SpectatorHudPayload;
 import com.controlswap.share.EquipMap;
+import com.controlswap.share.SharedEnder;
 import com.controlswap.share.SharedInv;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
 import net.minecraft.ChatFormatting;
@@ -269,10 +270,11 @@ public class GroupManager {
         // The team is gone: hand every online member their own inventory back and drop the shared body.
         for (UUID u : g.order) {
             ServerPlayer p = server.getPlayerList().getPlayer(u);
-            if (p != null) ((SharedInv) p.getInventory()).controlswap$unshare();
+            if (p != null) unshareMember(p);
         }
         g.bodyItems = null;
         g.bodyMap = null;
+        g.bodyEnder = null;
         deleteScoreboardTeam(g);
         save();
         return true;
@@ -296,7 +298,7 @@ public class GroupManager {
         rememberName(p); // cache the name so they show properly even after logging off
         // If they were sharing a different team's body, hand their own inventory back before adopting
         // this team's — otherwise the ensureShared below would leave them pointed at the old body.
-        if (p != null && old != null) ((SharedInv) p.getInventory()).controlswap$unshare();
+        if (p != null && old != null) unshareMember(p);
         addToScoreboardTeam(g, p); // also moves them off any previous team
         refreshTabFor(p);
         // A team that already has a shared inventory pulls the new member in immediately (their own
@@ -312,7 +314,7 @@ public class GroupManager {
         g.order.remove(player);
         save();
         ServerPlayer p = server.getPlayerList().getPlayer(player);
-        if (p != null) ((SharedInv) p.getInventory()).controlswap$unshare(); // hand back their own inventory
+        if (p != null) unshareMember(p); // hand back their own inventory + ender chest
         removeFromScoreboardTeam(p);
         refreshTabFor(p); // reset name/order to vanilla
         return true;
@@ -366,7 +368,10 @@ public class GroupManager {
         // only the first time the team is ever started; afterwards the existing (already-shared)
         // inventory is resumed as-is.
         if (g.bodyItems == null || g.bodyMap == null) seedBody(g, driver);
-        g.body.captureFrom(driver); // non-inventory body state (health/food/xp/effects/pos/ender chest)
+        // A team from before ender sharing has an inventory but no ender chest; seed it from the
+        // driver, who under the old copy-on-swap design was carrying the body's ender chest.
+        else if (g.bodyEnder == null) seedEnder(g, driver);
+        g.body.captureFrom(driver); // non-inventory body state (health/food/xp/effects/pos)
 
         for (UUID u : g.order) {
             ServerPlayer p = server.getPlayerList().getPlayer(u);
@@ -380,7 +385,7 @@ public class GroupManager {
         shareRespawn(g, driver); // unify the team on the starting driver's respawn point
         refreshTab(g);           // push team-colored names + team sort order to the tab list
         lockSpectators(g, driver);
-        claimTeamPets(g, driver); // pool every member's pets under the starting driver
+        sweepAllPets(g, driver); // one exhaustive pass: pool every member's pets and seed the index
         broadcast(g, Component.literal("Game started. Driver: " + name(driver)).withStyle(ChatFormatting.GREEN));
     }
 
@@ -421,6 +426,7 @@ public class GroupManager {
         g.lastCooldownSig = -1L;
         g.currentIndex = Math.max(0, g.order.indexOf(driver.getUUID()));
         if (g.bodyItems == null || g.bodyMap == null) seedBody(g, driver); // no saved inventory — degrade to a fresh seed
+        else if (g.bodyEnder == null) seedEnder(g, driver); // save predates ender sharing
         ensureShared(g, driver);
         setMode(driver, g.gamemode);
         if (g.body.initialized) {
@@ -992,21 +998,76 @@ public class GroupManager {
      * Shared pet ownership: a tamed mob (wolf/cat/parrot or any horse-family mount) owned by any
      * team member is handed to whoever currently drives, so it keeps following, defending and
      * obeying the live body across handoffs instead of sticking with the member who tamed it.
-     * Ownership isn't proximity-bound, so this sweeps every loaded entity in every dimension.
+     *
+     * <p>Ownership isn't proximity-bound, so this used to sweep every loaded entity in every
+     * dimension on every swap — cost scaling with the world's entity count (item entities, farms)
+     * rather than with the handful of pets. Instead each team keeps an index of its pets, fed by
+     * {@link #onEntityLoad} as they stream in, and a swap only visits those. Two safety nets keep
+     * the index from having to be exhaustive:</p>
+     * <ul>
+     *   <li>a bounded sweep around the body catches anything tamed since the last swap — while a
+     *       game runs every member is camera-locked onto the driver, so a member can only tame
+     *       something within a few blocks of it;</li>
+     *   <li>{@code start} does one full sweep, so anything missed is picked up by restarting.</li>
+     * </ul>
      */
     private void claimTeamPets(Group g, ServerPlayer driver) {
         if (driver == null) return;
-        for (ServerLevel level : server.getAllLevels()) {
-            for (Entity e : level.getAllEntities()) {
-                if (!(e instanceof OwnableEntity owned)) continue;
-                EntityReference<LivingEntity> ref = owned.getOwnerReference();
-                if (ref == null) continue;
-                UUID ownerId = ref.getUUID();
-                if (driver.getUUID().equals(ownerId) || !g.order.contains(ownerId)) continue;
-                if (e instanceof TamableAnimal t) t.setOwner(driver);
-                else if (e instanceof AbstractHorse h) h.setOwner(driver);
+        ServerLevel level = (ServerLevel) driver.level();
+        for (var it = g.petIds.iterator(); it.hasNext(); ) {
+            Entity pet = level.getEntityInAnyDimension(it.next());
+            if (pet == null || pet.isRemoved()) {
+                it.remove(); // unloaded or dead — onEntityLoad re-indexes it if it comes back
+                continue;
             }
+            claimPet(g, pet, driver);
         }
+        // Freshly tamed pets aren't in the index yet; a bounded (spatially indexed) query around the
+        // body finds them without touching the rest of the world.
+        for (Mob m : level.getEntitiesOfClass(Mob.class, driver.getBoundingBox().inflate(32.0),
+                m -> m instanceof OwnableEntity)) {
+            claimPet(g, m, driver);
+        }
+    }
+
+    /** Hand one pet to the driver if a team member owns it, and remember it for later swaps. */
+    private void claimPet(Group g, Entity e, ServerPlayer driver) {
+        if (!(e instanceof OwnableEntity owned)) return;
+        EntityReference<LivingEntity> ref = owned.getOwnerReference();
+        if (ref == null) return;
+        UUID ownerId = ref.getUUID();
+        if (ownerId == null || !g.order.contains(ownerId)) return;
+        g.petIds.add(e.getUUID());
+        if (driver.getUUID().equals(ownerId)) return; // already the driver's
+        if (e instanceof TamableAnimal t) t.setOwner(driver);
+        else if (e instanceof AbstractHorse h) h.setOwner(driver);
+    }
+
+    /** One exhaustive pass, on start only: seeds the index with pets already loaded anywhere. */
+    private void sweepAllPets(Group g, ServerPlayer driver) {
+        if (driver == null) return;
+        for (ServerLevel level : server.getAllLevels()) {
+            for (Entity e : level.getAllEntities()) claimPet(g, e, driver);
+        }
+    }
+
+    /**
+     * An entity entered a world (chunk load, spawn, dimension change). If a team member owns it,
+     * index it for that team's swaps — and if the team is live, hand it straight to the driver so a
+     * pet streaming in mid-turn doesn't spend the rest of the turn obeying a spectator.
+     */
+    public void onEntityLoad(Entity e) {
+        if (!(e instanceof OwnableEntity owned)) return;
+        EntityReference<LivingEntity> ref = owned.getOwnerReference();
+        if (ref == null) return;
+        UUID ownerId = ref.getUUID();
+        if (ownerId == null) return;
+        Group g = groupOf(ownerId);
+        if (g == null) return;
+        g.petIds.add(e.getUUID());
+        if (!g.running) return;
+        ServerPlayer driver = server.getPlayerList().getPlayer(g.currentDriver());
+        if (driver != null) claimPet(g, e, driver);
     }
 
     // ------------------------------------------------------------ shared inventory
@@ -1020,6 +1081,19 @@ public class GroupManager {
         EnumMap<EquipmentSlot, ItemStack> srcMap = ((EquipMap) (Object) src.controlswap$equipment()).controlswap$map();
         g.bodyMap = new EnumMap<>(EquipmentSlot.class);
         for (var e : srcMap.entrySet()) g.bodyMap.put(e.getKey(), e.getValue().copy());
+
+        seedEnder(g, from);
+    }
+
+    /**
+     * Create the team's shared ender chest as a deep copy of a player's. Also the migration path for
+     * a team that predates ender sharing: back then every driver carried a copy of the body's ender
+     * chest, so the current driver's is the body's.
+     */
+    private void seedEnder(Group g, ServerPlayer from) {
+        var ec = from.getEnderChestInventory();
+        g.bodyEnder = NonNullList.withSize(ec.getContainerSize(), ItemStack.EMPTY);
+        for (int i = 0; i < ec.getContainerSize(); i++) g.bodyEnder.set(i, ec.getItem(i).copy());
     }
 
     /** Point a member's inventory at the team body and push it to their client. */
@@ -1027,12 +1101,27 @@ public class GroupManager {
         if (g.bodyItems == null || g.bodyMap == null) return;
         ((SharedInv) p.getInventory()).controlswap$shareWith(g.bodyItems, g.bodyMap);
         p.containerMenu.broadcastFullState();
+        shareEnder(g, p);
+    }
+
+    /** Point a member's ender chest at the team's, if the team has one yet. Idempotent. */
+    private void shareEnder(Group g, ServerPlayer p) {
+        if (g.bodyEnder == null) return;
+        ((SharedEnder) p.getEnderChestInventory()).controlswap$enderShareWith(g.bodyEnder);
+    }
+
+    /** Hand a member back their own inventory and ender chest. */
+    private void unshareMember(ServerPlayer p) {
+        ((SharedInv) p.getInventory()).controlswap$unshare();
+        ((SharedEnder) p.getEnderChestInventory()).controlswap$enderUnshare();
     }
 
     /** Bind a member to the body only if it isn't already (mid-game joins / respawns). */
     private void ensureShared(Group g, ServerPlayer p) {
         if (g.bodyItems == null) return;
         if (!((SharedInv) p.getInventory()).controlswap$isShared()) shareMember(g, p);
+        // Safety net for a member who bound before the team had an ender chest to bind to.
+        else if (!((SharedEnder) p.getEnderChestInventory()).controlswap$enderShared()) shareEnder(g, p);
     }
 
     /** Mirror the driver's active effects onto a spectator (add / refresh / remove to match). */

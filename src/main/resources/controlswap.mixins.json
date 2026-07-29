@@ -21,7 +21,8 @@
     "ServerGamePacketListenerMixin",
     "ServerPlayerGameModeAccessor",
     "ServerPlayerGameModeMixin",
-    "ServerPlayerMixin"
+    "ServerPlayerMixin",
+    "SimpleContainerMixin"
   ],
   "injectors": {
     "defaultRequire": 1

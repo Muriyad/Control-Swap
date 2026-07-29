@@ -54,6 +54,17 @@ public class Group {
     public NonNullList<ItemStack> bodyItems;
     public EnumMap<EquipmentSlot, ItemStack> bodyMap;
 
+    // The team's single shared ender chest, bound the same way. Shared rather than copied on each
+    // handoff so a swap touches nothing: re-applying identical slots still marks the container
+    // dirty, and listeners pay for it (ShulkerBoxTooltip writes a cache file to disk on the
+    // receiving client's render thread). Null for a team that predates ender sharing until its
+    // next start seeds it from the driver.
+    public NonNullList<ItemStack> bodyEnder;
+
+    // Entity UUIDs of this team's pets, so a swap re-owns them without sweeping the world. Runtime
+    // only: rebuilt as pets stream in (GroupManager.onEntityLoad) and by the full sweep on start.
+    public final Set<UUID> petIds = new HashSet<>();
+
     // Entity id of the driver's vehicle as last broadcast to spectators (-1 = none). Lets us
     // re-seat spectators only when the driver mounts/dismounts, not every tick — re-seating a
     // horse-family mount each tick made the spectator camera's pitch snap (jitter). Runtime only.

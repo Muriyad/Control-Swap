@@ -8,6 +8,7 @@ import com.controlswap.net.SpectatorHudPayload;
 import net.fabricmc.api.ModInitializer;
 import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
 import net.fabricmc.fabric.api.entity.event.v1.ServerPlayerEvents;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerEntityEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.fabricmc.fabric.api.networking.v1.PayloadTypeRegistry;
@@ -50,6 +51,12 @@ public class ControlSwapMod implements ModInitializer {
         // After respawn the player entity is rebuilt — re-bind the body and spectator cameras.
         ServerPlayerEvents.AFTER_RESPAWN.register((oldPlayer, newPlayer, alive) -> {
             if (manager != null) manager.onPlayerRespawn(newPlayer);
+        });
+
+        // Index team-owned pets as they stream in, so a swap re-owns them from that index instead
+        // of sweeping every loaded entity in every dimension.
+        ServerEntityEvents.ENTITY_LOAD.register((entity, world) -> {
+            if (manager != null) manager.onEntityLoad(entity);
         });
 
         // On (re)connect, re-apply the player's team color (scoreboard team) and tab entry.
