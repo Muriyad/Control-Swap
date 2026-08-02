@@ -14,10 +14,12 @@
     "JumpableVehicleBarMixin",
     "LivingEntityUseAccessor",
     "LivingEntityUseEffectMixin",
+    "LivingEntityWalkSpeedMixin",
     "LocalPlayerJumpAccessor",
-    "MouseHandlerMixin",
     "PlayerTabOverlayMixin",
+    "RemotePlayerBodyMixin",
     "ScreenEffectRendererMixin",
+    "SoundOptionsScreenMixin",
     "SpectatorGuiMixin"
   ],
   "injectors": {

@@ -18,6 +18,7 @@
     "PlayerDataStorageMixin",
     "PlayerListMixin",
     "PlayerMixin",
+    "PlayerSleepAccessor",
     "ServerGamePacketListenerMixin",
     "ServerPlayerGameModeAccessor",
     "ServerPlayerGameModeMixin",

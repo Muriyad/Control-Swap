@@ -1,2 +1,6 @@
 {
+  "options.controlswap.title": "Control Swap",
+  "options.controlswap.volume": "Control Swap",
+  "options.controlswap.swapOnCountdown": "Swap On Countdown",
+  "options.controlswap.swapOffCountdown": "Swap Off Countdown"
 }

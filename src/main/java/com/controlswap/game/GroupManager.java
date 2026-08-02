@@ -2,8 +2,14 @@ package com.controlswap.game;
 
 import com.controlswap.mixin.CooldownInstanceAccessor;
 import com.controlswap.mixin.ItemCooldownsAccessor;
+import com.controlswap.mixin.PlayerSleepAccessor;
 import com.controlswap.net.BodyCooldownsPayload;
 import com.controlswap.net.BossFacesPayload;
+import com.controlswap.net.CountdownSettingPayload;
+import com.controlswap.net.SwapCountdownPayload;
+import com.controlswap.net.TeamHintsPayload;
+import com.controlswap.share.TeamMode;
+import com.controlswap.share.TeamMode.Mode;
 import com.controlswap.net.SpectatorHudPayload;
 import com.controlswap.share.EquipMap;
 import com.controlswap.share.SharedEnder;
@@ -11,6 +17,7 @@ import com.controlswap.share.SharedInv;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
 import net.minecraft.ChatFormatting;
 import net.minecraft.advancements.AdvancementHolder;
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.NonNullList;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.game.ClientboundPlayerInfoUpdatePacket;
@@ -40,6 +47,7 @@ import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.entity.projectile.throwableitemprojectile.ThrownEnderpearl;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.GameType;
+import net.minecraft.world.level.block.BedBlock;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.scores.PlayerTeam;
 import net.minecraft.world.scores.Team;
@@ -323,6 +331,9 @@ public class GroupManager {
     /** On (re)connect, re-apply the player's team color + tab entry (scoreboard membership may be stale). */
     public void onPlayerJoin(ServerPlayer p) {
         rememberName(p); // keep the name cache fresh for offline display later
+        // Fresh client, empty autofill hints — resend next tick. Needed explicitly because a
+        // non-member joining doesn't change the lists, so the signature check wouldn't fire.
+        lastHintSig = null;
         Group g = groupOf(p.getUUID());
         if (g != null) {
             addToScoreboardTeam(g, p);
@@ -468,6 +479,7 @@ public class GroupManager {
     // ------------------------------------------------------------------ main tick
     public void tick() {
         hudTick++;
+        syncTeamHints();
         for (Group g : groups.values()) {
             if (!g.running) continue;
             // Suspended by a server restart: nothing to tick until the first unbenched member logs
@@ -492,6 +504,7 @@ public class GroupManager {
                     swap(g);
                     continue;
                 }
+                sendCountdown(g, driver);
             }
 
             // Restart-resume: keep trying to re-seat the driver on the persisted vehicle until it
@@ -869,7 +882,14 @@ public class GroupManager {
                 driver.getAirSupply(), slot,
                 g.replayAttackTicker, g.replaySwapTicker,
                 g.jumpRidingScale,
-                g.spectatorBlindness, driver.gameMode.getGameModeForPlayer().getId());
+                g.spectatorBlindness, driver.gameMode.getGameModeForPlayer().getId(),
+                // Exact look angles. The vanilla entity tracker would give the spectator these
+                // packed into a byte (1.40625° per step) every 2 ticks; the camera is locked to
+                // the driver, so that quantization is the whole view. See the payload's javadoc.
+                driver.getYRot(), driver.getXRot(),
+                // And the body position, for the same 2-tick reason. This runs at END_SERVER_TICK,
+                // after the entity ticks, so it's the authoritative post-tick position.
+                driver.getX(), driver.getY(), driver.getZ());
         ServerPlayNetworking.send(spectator, payload);
     }
 
@@ -897,10 +917,17 @@ public class GroupManager {
         ServerPlayer old = server.getPlayerList().getPlayer(g.currentDriver());
         List<Mob> aggro = null;
         Entity vehicle = null;
+        BlockPos bed = null;
+        int sleepCounter = 0;
         if (old != null) {
             aggro = collectAggro(old); // capture before the gamemode change clears mob targets
             vehicle = old.getVehicle(); // capture before SPECTATOR auto-dismounts them
-            if (old.isSleeping()) old.stopSleeping(); // don't hand off a sleeping body
+            // Where the body was sleeping, and how long it had been asleep — both read BEFORE the
+            // wake below, which clears the sleeping position and rewrites sleepCounter
+            // (stopSleeping -> stopSleepInBed). Re-applied to the new driver after applyTo.
+            bed = old.getSleepingPos().orElse(null);
+            sleepCounter = ((PlayerSleepAccessor) old).controlswap$getSleepCounter();
+            if (old.isSleeping()) old.stopSleeping(); // the outgoing player leaves the bed...
             old.closeContainer(); // return any cursor-held item to the shared inventory
             // Never snapshot a corpse. A driver forced off the wheel while on the respawn screen
             // (benched, or the sole eligible member logging back out) would otherwise write 0
@@ -927,12 +954,31 @@ public class GroupManager {
             if (next.isPassenger()) next.stopRiding();
             next.startRiding(vehicle, true, true); // keep riding the boat/horse/strider/etc.
         }
+        // ...and the incoming one takes their place in it, so the BODY never gets out of bed. Must
+        // run after applyTo, which sets the pose from a snapshot taken once the old driver was
+        // already awake. startSleeping is the unvalidated form (startSleepInBed would re-run the
+        // bed-obstructed / monsters-nearby / wrong-time checks) — right here, because the body was
+        // already sleeping legitimately; we only re-check the bed still exists, since a swap can't
+        // assume the block survived the turn. Carrying sleepCounter keeps the night-skip progress:
+        // it needs 100 ticks, which a short swap period would otherwise restart forever.
+        if (bed != null && next.level().getBlockState(bed).getBlock() instanceof BedBlock) {
+            next.startSleeping(bed);
+            ((PlayerSleepAccessor) next).controlswap$setSleepCounter(sleepCounter);
+            // startSleeping (unlike startSleepInBed) doesn't refresh the level's sleeping tally.
+            next.level().updateSleepingPlayerList();
+        }
         transferEnderPearls(old, next); // pearls teleport their owner — keep them on the body
         g.lastCooldownSig = -1L; // applyTo re-applied cooldowns (+ a vanilla packet to next) — force a resend to fix next's sweep
         g.timer = g.periodTicks;
         lockSpectators(g, next);
         if (aggro != null) transferAggro(aggro, old, next);
         claimTeamPets(g, next); // team pets follow the live body across the handoff
+        // Fourth, higher ding, landing on the handoff itself. Sent from here rather than from the
+        // countdown so it also fires for a swap that had no countdown (driver logged off / benched)
+        // and, more importantly, so it marks the moment control ACTUALLY moved rather than a
+        // predicted one — 'next' above is only a forecast until this point.
+        if (old != null && old != next) ServerPlayNetworking.send(old, new SwapCountdownPayload(false, 0));
+        ServerPlayNetworking.send(next, new SwapCountdownPayload(true, 0));
     }
 
     /**
@@ -1286,28 +1332,17 @@ public class GroupManager {
     // How depends on the COMMAND (resolved from the CommandContext in EntityArgumentMixin, which is
     // why these take a command name):
     //   COLLAPSE (default: give/tp/effect/kill/…) — every member, and the team name, resolve to the
-    //             team's live driver (= the shared body); hidden spectators drop out.
+    //             team's live driver (= the shared body); hidden spectators drop out. Typing a hidden
+    //             member's NAME is an error, not a back door onto the body (isHiddenMemberName).
     //   EXPAND   (title/tellraw/playsound/particle/stopsound) — a member or the team name resolves to
     //             ALL online members, so client-side feedback reaches spectators too, not just the body.
     //   SUPPRESS (kick/msg/tell/w/spectate + Control Swap's own commands) — no remap; target the real
     //             individual(s) a selector names. Team names do not resolve for these.
     // Non-members and members of stopped teams always resolve to themselves (vanilla).
 
-    private enum Mode { COLLAPSE, EXPAND, SUPPRESS }
-
-    // Commands that must keep targeting the real individual (never the team-collapsed driver).
-    private static final Set<String> SUPPRESS_COMMANDS =
-            Set.of("kick", "msg", "tell", "w", "teammsg", "spectate", "controlswap");
-    // Display/feedback commands whose targets should be EVERY member (spectators are camera-locked but
-    // titles/chat/sounds/particles render per-client, so collapsing to the driver would skip them).
-    private static final Set<String> EXPAND_COMMANDS =
-            Set.of("title", "tellraw", "playsound", "particle", "stopsound");
-
+    // The mode table lives in TeamMode because the CLIENT needs the same answer for autofill.
     private static Mode modeFor(String command) {
-        if (command == null) return Mode.COLLAPSE;
-        if (SUPPRESS_COMMANDS.contains(command)) return Mode.SUPPRESS;
-        if (EXPAND_COMMANDS.contains(command)) return Mode.EXPAND;
-        return Mode.COLLAPSE;
+        return TeamMode.forCommand(command);
     }
 
     private ServerPlayer driverOf(Group g) {
@@ -1319,8 +1354,8 @@ public class GroupManager {
      * independently addressable player. {@code EntitySelectorMixin} drops these from the selector
      * candidate pool (before sort/limit/random), so a team is one candidate (its driver = the body):
      * {@code @a}/{@code @e}/{@code @r}/{@code /execute as @a}/{@code /team … @a} see one player per
-     * team, and a random pick can't land on the same team twice. They stay reachable by NAME (that
-     * path skips the pool and collapses to the driver via {@link #resolveSinglePlayer}).
+     * team, and a random pick can't land on the same team twice. Their NAME doesn't reach them either
+     * — that path skips the pool, so it's rejected separately in {@link #isHiddenMemberName}.
      */
     public boolean isNonDriverMember(Entity e) {
         if (!(e instanceof ServerPlayer p)) return false;
@@ -1424,12 +1459,93 @@ public class GroupManager {
         return treatTeamAsPlayer && modeFor(command) != Mode.SUPPRESS;
     }
 
+    /**
+     * True if a bare typed player NAME must be rejected outright: it belongs to ANY member of a running
+     * team — the driver included — and the command isn't one that deliberately addresses real
+     * individuals.
+     *
+     * <p>Team-as-player means the team is the only handle on the body. {@code @a} already yields one
+     * player per team ({@link #isNonDriverMember}) and autofill offers only team names, so personal
+     * names can't stay a parallel way in. The driver's name is rejected along with the rest: which
+     * member is driving is an implementation detail that changes every period, so a command written
+     * against it would silently retarget on the next swap.</p>
+     *
+     * <p>SUPPRESS commands (kick/msg/spectate/controlswap) remain the escape hatch for addressing a
+     * real individual — which is also what keeps {@code /controlswap removeplayer <name>} working.</p>
+     */
+    public boolean isHiddenMemberName(String name, String command) {
+        if (!treatTeamAsPlayer || name == null || modeFor(command) == Mode.SUPPRESS) return false;
+        return isRunningTeamMemberName(name);
+    }
+
     /** True if this online-player name belongs to a member of a running team (hide it from autofill). */
     public boolean isRunningTeamMemberName(String name) {
         ServerPlayer p = server.getPlayerList().getPlayerByName(name);
         if (p == null) return false;
         Group g = groupOf(p.getUUID());
         return g != null && g.running;
+    }
+
+    /** Seconds of level counting before a swap. The fourth, higher ding is sent by {@link #swap}. */
+    private static final int COUNTDOWN_SECONDS = 3;
+
+    /**
+     * Beep the two players a swap is about to move control between: the outgoing driver hears the
+     * "swap off" countdown, the incoming one hears "swap on". Nobody else is involved, so nobody else
+     * is sent anything.
+     *
+     * <p>Called only on ticks where the timer actually moved, so a turn held on the respawn screen
+     * doesn't beep — the countdown then resumes with the timer, staying in step with the boss bar.
+     * Whether the beep is audible is the recipient's own setting, decided client-side.</p>
+     */
+    private void sendCountdown(Group g, ServerPlayer driver) {
+        if (g.timer % 20 != 0 || g.timer > COUNTDOWN_SECONDS * 20) return;
+        // Same "who's actually next" rule the boss bar uses; null means the driver is the only
+        // eligible member, so no swap is coming and there is nothing to count down to.
+        ServerPlayer next = firstOnlineFrom(g, g.currentIndex + 1);
+        if (next == null || next == driver) return;
+
+        int secondsLeft = g.timer / 20;
+        ServerPlayNetworking.send(driver, new SwapCountdownPayload(false, secondsLeft));
+        ServerPlayNetworking.send(next, new SwapCountdownPayload(true, secondsLeft));
+    }
+
+    /** {@code /controlswap countdown[s]} — ask the running player's client to change its own setting. */
+    public void setCountdown(ServerPlayer p, CountdownSettingPayload.Which which, boolean value) {
+        ServerPlayNetworking.send(p, new CountdownSettingPayload(which, value));
+    }
+
+    // Signature of the last autofill picture pushed to clients; null forces a resend (fresh client).
+    private String lastHintSig = null;
+
+    /**
+     * Push the hidden-name / team-name lists to every client when they change.
+     *
+     * <p>This has to be pushed because entity-argument autofill is built CLIENT-side: vanilla's
+     * {@code EntityArgument} implements {@code listSuggestions} itself, so a client answers
+     * {@code /give <tab>} from its own tab list without asking the server. Filtering it in the mixin
+     * alone therefore only ever worked on the HOST, whose integrated server put a live
+     * {@code GroupManager} in the same JVM; every remote client saw unfiltered vanilla names.
+     *
+     * <p>Cheap enough to check every tick (a handful of short strings) and that way it picks up every
+     * cause of a change — start/stop, add/remove, bench, join/leave, the settings toggle — without a
+     * call at each site.</p>
+     */
+    private void syncTeamHints() {
+        List<String> teams = new ArrayList<>();
+        List<String> members = new ArrayList<>();
+        if (treatTeamAsPlayer) {
+            for (Group g : groups.values()) {
+                if (!g.running) continue;
+                if (driverOf(g) != null) teams.add(g.name); // no driver online = no body to target
+                for (ServerPlayer p : onlineMembers(g)) members.add(p.getGameProfile().name());
+            }
+        }
+        String sig = teams + "|" + members;
+        if (sig.equals(lastHintSig)) return;
+        lastHintSig = sig;
+        TeamHintsPayload payload = new TeamHintsPayload(teams, members);
+        for (ServerPlayer p : server.getPlayerList().getPlayers()) ServerPlayNetworking.send(p, payload);
     }
 
     /** Names of running teams whose driver is online, to offer as autofill targets. */

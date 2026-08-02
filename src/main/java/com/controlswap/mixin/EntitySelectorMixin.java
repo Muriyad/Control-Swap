@@ -16,9 +16,11 @@ import java.util.List;
  * Team-as-player at the candidate-pool level: drop non-driver members of running teams from a
  * selector's gathered list BEFORE vanilla sorts/limits/randomises it. {@code sortAndLimit} is the
  * shared choke point for the multi-target paths ({@code @a}/{@code @e}/{@code @r}/{@code @p}/
- * {@code @e[limit=…]}, and {@code ScoreHolderArgument}'s {@code @}-forms → {@code /team … @a}); the
- * {@code @s}, name, and UUID paths never reach it, so a spectator is still targetable by their own
- * name (which collapses to the driver via the getter — see {@code EntityArgumentMixin}).
+ * {@code @e[limit=…]}, and {@code ScoreHolderArgument}'s {@code @}-forms → {@code /team … @a}).
+ *
+ * <p>The {@code @s}, name, and UUID paths never reach it — they return early off the selector's own
+ * fields. Those are handled in {@code EntityArgumentMixin} instead, which rejects a hidden member's
+ * NAME outright and collapses the rest onto the driver.</p>
  *
  * <p>Why here and not the getter RETURN: random/limit is applied INSIDE {@code findPlayers}/{@code
  * findEntities}, so a 3-member team would otherwise be 3× as likely to be picked by {@code @r} before

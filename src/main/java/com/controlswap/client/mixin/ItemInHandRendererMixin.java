@@ -49,10 +49,14 @@ public abstract class ItemInHandRendererMixin {
     /**
      * Pin the hand sway to zero while spectating. Vanilla sways the first-person hand by the gap
      * between the local player's per-frame view rotation and its smoothed {@code xBob}/{@code yBob}
-     * trail — but a spectator's local rotation has multiple writers (the per-tick driver mirror and
-     * the server's spectator-teleport packets), none frame-smooth, so that gap oscillated and the
-     * hand wandered across the screen as the driver turned. Returning the smoothed value from the
-     * rotation reads makes the gap identically zero: the hand sits rigidly in camera space.
+     * trail — but a spectator's local rotation has multiple writers (the per-tick driver mirror, the
+     * server's spectator-teleport packets, and the spectator's own mouse), none frame-smooth, so that
+     * gap oscillated and the hand wandered across the screen as the driver turned. Returning the
+     * smoothed value from the rotation reads makes the gap identically zero: the hand sits rigidly in
+     * camera space.
+     *
+     * <p>This carries the whole load now — it is why the mouse can be left unblocked (so freelook
+     * mods still receive their deltas) without the hand sliding around.</p>
      */
     @Redirect(method = "submitHandsWithItems",
             at = @At(value = "INVOKE",

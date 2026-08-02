@@ -10,7 +10,8 @@
   "environment": "*",
   "entrypoints": {
     "main": ["com.controlswap.ControlSwapMod"],
-    "client": ["com.controlswap.client.ControlSwapClient"]
+    "client": ["com.controlswap.client.ControlSwapClient"],
+    "modmenu": ["com.controlswap.client.ModMenuIntegration"]
   },
   "mixins": [
     "controlswap.mixins.json",

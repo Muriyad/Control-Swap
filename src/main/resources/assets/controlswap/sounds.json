@@ -1,0 +1,7 @@
+{
+  "swap_ding": {
+    "sounds": [
+      { "name": "minecraft:note/pling" }
+    ]
+  }
+}

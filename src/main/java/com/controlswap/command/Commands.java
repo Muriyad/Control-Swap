@@ -4,10 +4,12 @@ import com.controlswap.ControlSwapMod;
 import com.controlswap.game.Group;
 import com.controlswap.game.GroupManager;
 import com.controlswap.gui.OrderGui;
+import com.controlswap.net.CountdownSettingPayload;
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.arguments.BoolArgumentType;
 import com.mojang.brigadier.arguments.IntegerArgumentType;
 import com.mojang.brigadier.arguments.StringArgumentType;
+import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import com.mojang.brigadier.context.CommandContext;
 import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import com.mojang.brigadier.suggestion.SuggestionProvider;
@@ -40,50 +42,59 @@ public class Commands {
             SharedSuggestionProvider.suggest(
                     Stream.concat(Group.colorNames().stream(), Stream.of("pink")), b);
 
+    /**
+     * An admin subcommand: op level 2. The requirement sits on each branch rather than on the
+     * {@code controlswap} root because Brigadier ANDs a parent's requirement into every child, so a
+     * root-level gate would also lock out {@code countdown}/{@code countdowns} — those edit the
+     * caller's OWN client settings and are meant for everyone.
+     */
+    private static LiteralArgumentBuilder<CommandSourceStack> admin(String name) {
+        // COMMANDS_GAMEMASTER == op permission level 2.
+        return literal(name).requires(s -> s.permissions().hasPermission(Permissions.COMMANDS_GAMEMASTER));
+    }
+
     public static void register(CommandDispatcher<CommandSourceStack> d) {
         d.register(literal("controlswap")
-                // COMMANDS_GAMEMASTER == op permission level 2.
-                .requires(s -> s.permissions().hasPermission(Permissions.COMMANDS_GAMEMASTER))
-                .then(literal("create")
+                .then(admin("create")
                         .then(argument("team", StringArgumentType.word())
                                 .executes(c -> create(c, "white"))
                                 .then(argument("color", StringArgumentType.word()).suggests(COLORS)
                                         .executes(c -> create(c, StringArgumentType.getString(c, "color"))))))
-                .then(literal("delete")
+                .then(admin("delete")
                         .then(argument("team", StringArgumentType.word()).suggests(TEAMS)
                                 .executes(Commands::delete)))
-                .then(literal("addplayer")
+                .then(admin("addplayer")
                         .then(argument("team", StringArgumentType.word()).suggests(TEAMS)
                                 .then(argument("players", EntityArgument.players())
                                         .executes(Commands::addPlayer))))
-                .then(literal("removeplayer")
+                .then(admin("removeplayer")
                         .then(argument("players", EntityArgument.players())
                                 .executes(Commands::removePlayer)))
-                .then(literal("bench")
+                .then(admin("bench")
                         // /controlswap bench — list who is currently benched.
                         .executes(Commands::benchList)
                         // /controlswap bench <players> <true|false> — bench AFK members from the rotation.
                         .then(argument("players", EntityArgument.players())
                                 .then(argument("benched", BoolArgumentType.bool())
                                         .executes(Commands::bench))))
-                .then(literal("order")
+                .then(admin("order")
                         .then(argument("team", StringArgumentType.word()).suggests(TEAMS)
                                 .executes(Commands::order)))
-                .then(literal("start")
+                .then(admin("start")
                         .executes(c -> {
                             mgr().startAll();
                             return msg(c, "Started all groups.");
                         })
                         .then(argument("team", StringArgumentType.word()).suggests(TEAMS)
                                 .executes(Commands::startOne)))
-                .then(literal("stop")
+                .then(admin("stop")
                         .executes(c -> {
                             mgr().stopAll();
                             return msg(c, "Stopped all groups.");
                         })
                         .then(argument("team", StringArgumentType.word()).suggests(TEAMS)
                                 .executes(Commands::stopOne)))
-                .then(literal("period")
+                .then(admin("period")
                         // /controlswap period <ticks>  — sets the default + every team.
                         .then(argument("ticks", IntegerArgumentType.integer(20))
                                 .executes(Commands::periodAll))
@@ -91,7 +102,7 @@ public class Commands {
                         .then(argument("team", StringArgumentType.word()).suggests(TEAMS)
                                 .then(argument("ticks", IntegerArgumentType.integer(20))
                                         .executes(Commands::periodOne))))
-                .then(literal("blindness")
+                .then(admin("blindness")
                         // /controlswap blindness <enabled>  — sets the default + every team.
                         .then(argument("enabled", BoolArgumentType.bool())
                                 .executes(Commands::blindnessAll))
@@ -99,11 +110,21 @@ public class Commands {
                         .then(argument("team", StringArgumentType.word()).suggests(TEAMS)
                                 .then(argument("enabled", BoolArgumentType.bool())
                                         .executes(Commands::blindnessOne))))
-                .then(literal("treatTeamAsPlayer")
+                .then(admin("treatTeamAsPlayer")
+                        // /controlswap treatTeamAsPlayer — reports the current setting.
+                        .executes(Commands::treatTeamAsPlayerQuery)
                         // /controlswap treatTeamAsPlayer <true|false> — selectors resolve a team to its driver.
                         .then(argument("enabled", BoolArgumentType.bool())
                                 .executes(Commands::treatTeamAsPlayer)))
-                .then(literal("status").executes(Commands::status))
+                // /controlswap countdown <swapOn|swapOff> <bool> — fallback for players without ModMenu.
+                .then(literal("countdown")
+                        .then(literal("swapOn")
+                                .then(argument("enabled", BoolArgumentType.bool())
+                                        .executes(c -> countdown(c, CountdownSettingPayload.Which.SWAP_ON))))
+                        .then(literal("swapOff")
+                                .then(argument("enabled", BoolArgumentType.bool())
+                                        .executes(c -> countdown(c, CountdownSettingPayload.Which.SWAP_OFF)))))
+                .then(admin("status").executes(Commands::status))
         );
     }
 
@@ -221,8 +242,26 @@ public class Commands {
     private static int treatTeamAsPlayer(CommandContext<CommandSourceStack> c) {
         boolean enabled = BoolArgumentType.getBool(c, "enabled");
         mgr().setTreatTeamAsPlayer(enabled);
-        return msg(c, "Treat team as player " + (enabled ? "enabled" : "disabled")
-                + " — selectors " + (enabled ? "now resolve each team to its driver." : "target players individually (vanilla)."));
+        return msg(c, "treatTeamAsPlayer: " + enabled);
+    }
+
+    /**
+     * The countdown toggles are per-player CLIENT settings (that's what ModMenu edits), so this doesn't
+     * store anything server-side — it asks the caller's own client to change its config. The reply can
+     * still state the result because the command always names an explicit true/false: there's no toggle
+     * to resolve, so we already know the outcome without reading the client back.
+     */
+    private static int countdown(CommandContext<CommandSourceStack> c, CountdownSettingPayload.Which which)
+            throws CommandSyntaxException {
+        ServerPlayer p = c.getSource().getPlayerOrException(); // a personal setting needs a person
+        boolean enabled = BoolArgumentType.getBool(c, "enabled");
+        mgr().setCountdown(p, which, enabled);
+        String label = which == CountdownSettingPayload.Which.SWAP_ON ? "Swap on countdown" : "Swap off countdown";
+        return msg(c, label + " is now: " + enabled);
+    }
+
+    private static int treatTeamAsPlayerQuery(CommandContext<CommandSourceStack> c) {
+        return msg(c, "treatTeamAsPlayer is currently set to: " + mgr().treatTeamAsPlayer());
     }
 
     private static int status(CommandContext<CommandSourceStack> c) {

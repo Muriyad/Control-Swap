@@ -4,7 +4,10 @@ import com.controlswap.command.Commands;
 import com.controlswap.game.GroupManager;
 import com.controlswap.net.BodyCooldownsPayload;
 import com.controlswap.net.BossFacesPayload;
+import com.controlswap.net.CountdownSettingPayload;
 import com.controlswap.net.SpectatorHudPayload;
+import com.controlswap.net.SwapCountdownPayload;
+import com.controlswap.net.TeamHintsPayload;
 import net.fabricmc.api.ModInitializer;
 import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
 import net.fabricmc.fabric.api.entity.event.v1.ServerPlayerEvents;
@@ -32,6 +35,11 @@ public class ControlSwapMod implements ModInitializer {
         PayloadTypeRegistry.clientboundPlay().register(SpectatorHudPayload.TYPE, SpectatorHudPayload.CODEC);
         PayloadTypeRegistry.clientboundPlay().register(BossFacesPayload.TYPE, BossFacesPayload.CODEC);
         PayloadTypeRegistry.clientboundPlay().register(BodyCooldownsPayload.TYPE, BodyCooldownsPayload.CODEC);
+        // Command autofill is built client-side, so the names treatTeamAsPlayer hides must be pushed.
+        PayloadTypeRegistry.clientboundPlay().register(TeamHintsPayload.TYPE, TeamHintsPayload.CODEC);
+        // Pre-swap countdown beeps, and the command's remote-control of the client's countdown toggles.
+        PayloadTypeRegistry.clientboundPlay().register(SwapCountdownPayload.TYPE, SwapCountdownPayload.CODEC);
+        PayloadTypeRegistry.clientboundPlay().register(CountdownSettingPayload.TYPE, CountdownSettingPayload.CODEC);
 
         ServerLifecycleEvents.SERVER_STARTED.register(server -> {
             manager = new GroupManager(server);

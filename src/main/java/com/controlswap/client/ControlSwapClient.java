@@ -5,11 +5,16 @@ import com.controlswap.client.mixin.LocalPlayerJumpAccessor;
 import com.controlswap.mixin.LivingEntityTickerAccessor;
 import com.controlswap.net.BodyCooldownsPayload;
 import com.controlswap.net.BossFacesPayload;
+import com.controlswap.net.CountdownSettingPayload;
 import com.controlswap.net.SpectatorHudPayload;
+import com.controlswap.net.SwapCountdownPayload;
+import com.controlswap.net.TeamHintsPayload;
+import com.controlswap.share.TeamHints;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.api.EnvType;
 import net.fabricmc.api.Environment;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
@@ -34,6 +39,8 @@ public class ControlSwapClient implements ClientModInitializer {
 
     @Override
     public void onInitializeClient() {
+        ClientConfig.load();
+
         ClientPlayNetworking.registerGlobalReceiver(SpectatorHudPayload.TYPE,
                 (payload, context) -> context.client().execute(() -> SpectatorHudState.update(payload)));
 
@@ -45,6 +52,31 @@ public class ControlSwapClient implements ClientModInitializer {
         // wrong after a swap by vanilla means alone. See applyBodyCooldowns / ItemCooldownsClientMixin.
         ClientPlayNetworking.registerGlobalReceiver(BodyCooldownsPayload.TYPE,
                 (payload, context) -> context.client().execute(() -> applyBodyCooldowns(context.client(), payload)));
+
+        // Which player names treatTeamAsPlayer hides from command autofill, and which team names to
+        // offer instead. Entity-argument suggestions are computed on THIS side (the client answers
+        // /give <tab> from its own tab list, never asking the server), so the server has to tell us —
+        // see TeamHints. Cleared on disconnect so one world's teams don't leak into the next.
+        ClientPlayNetworking.registerGlobalReceiver(TeamHintsPayload.TYPE,
+                (payload, context) -> TeamHints.update(payload.teams(), payload.members()));
+        ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> TeamHints.clear());
+
+        // One beep of the pre-swap countdown. Whether it plays is decided HERE, not server-side:
+        // the toggles are personal client settings (ModMenu / ClientConfig), so the server sends the
+        // beep to the two players involved and lets each one's config have the final say.
+        ClientPlayNetworking.registerGlobalReceiver(SwapCountdownPayload.TYPE,
+                (payload, context) -> context.client().execute(() -> ControlSwapOptions.playCountdown(payload)));
+
+        // /controlswap countdown — the command's way of editing this client's config for players who
+        // don't have ModMenu. The chat reply comes from the server; this just applies the value.
+        ClientPlayNetworking.registerGlobalReceiver(CountdownSettingPayload.TYPE,
+                (payload, context) -> context.client().execute(() -> {
+                    if (payload.which() == CountdownSettingPayload.Which.SWAP_ON) {
+                        ClientConfig.setSwapOnCountdown(payload.value());
+                    } else {
+                        ClientConfig.setSwapOffCountdown(payload.value());
+                    }
+                }));
 
         // (Spectator blindness is rendered as real distance fog via FogRendererMixin, gated on
         // the `blind` flag in the HUD payload — see SpectatorHudState.blindActive().)
@@ -58,6 +90,29 @@ public class ControlSwapClient implements ClientModInitializer {
         // client-side these never tick damage/starvation, and the server re-asserts the spectator's
         // real values on swap, so nothing leaks server-side.
         ClientTickEvents.END_CLIENT_TICK.register(ControlSwapClient::mirrorDriverToLocal);
+
+        // The driver's eased view is advanced at the START of the tick, not the end: the body
+        // write happens inside the driver entity's own tick (RemotePlayerBodyMixin), which is long
+        // over by END_CLIENT_TICK, so advancing there would feed that write a tick-stale position.
+        ClientTickEvents.START_CLIENT_TICK.register(ControlSwapClient::advanceDriverView);
+    }
+
+    /** Once per client tick, before the entities tick. See SpectatorHudState#advanceDriverView. */
+    private static void advanceDriverView(net.minecraft.client.Minecraft mc) {
+        if (!SpectatorHudState.spectating()) {
+            SpectatorHudState.resetDriverView();
+            csLookDriverId = -1;
+            return;
+        }
+        // Reset on a change of driver: the easing must not sweep between two different players'
+        // aim, or across the gap between where they stand.
+        Entity cam = mc.getCameraEntity();
+        int driverId = cam instanceof Player d && d != mc.player ? d.getId() : -1;
+        if (driverId != csLookDriverId) {
+            SpectatorHudState.resetDriverView();
+            csLookDriverId = driverId;
+        }
+        SpectatorHudState.advanceDriverView();
     }
 
     private static boolean wasSpectating;
@@ -70,6 +125,10 @@ public class ControlSwapClient implements ClientModInitializer {
     private static int csUseLastCount;
     private static net.minecraft.world.InteractionHand csUseHand;
     private static ItemStack csUseLastItem = ItemStack.EMPTY;
+
+    // Whose look angles the easing in SpectatorHudState is currently tracking, so a handoff to a
+    // different driver snaps instead of sweeping the camera across the two players' aim.
+    private static int csLookDriverId = -1;
 
     private static void mirrorDriverToLocal(net.minecraft.client.Minecraft mc) {
         LocalPlayer lp = mc.player;
@@ -103,6 +162,8 @@ public class ControlSwapClient implements ClientModInitializer {
         // as the fallback for the gaps when the driver entity isn't loaded (dimension change).
         Entity cam = mc.getCameraEntity();
         Player driver = cam instanceof Player d && d != lp ? d : null;
+
+        // (The driver's eased view was advanced at START_CLIENT_TICK — see advanceDriverView.)
 
         // Max health first (attribute) so the hearts show the right container count, then current
         // health. Clamp health above 0 so we never trip the client's death/dying handling on the
@@ -188,11 +249,50 @@ public class ControlSwapClient implements ClientModInitializer {
         // packets result: vanilla suppresses them while the camera is another entity.
         //
         // Also mirror the swing animation so the first-person hand (GameRendererHandMixin)
-        // swings in step. The hand doesn't sway off the snapped rotation — sway is pinned to
-        // zero in ItemInHandRendererMixin — and the spectator's own mouse-turn is blocked
-        // (MouseHandlerMixin). Runs after the local player's own tick (END_CLIENT_TICK), so
-        // these values win at render time.
+        // swings in step. Runs after the local player's own tick (END_CLIENT_TICK), so these
+        // values win at render time.
+        //
+        // The spectator's mouse is deliberately NOT blocked, so between ticks their own rotation
+        // drifts off the driver's before this snaps it back. Nothing on screen reads it: the
+        // camera takes its rotation from the driver ENTITY, and the first-person hand's sway is
+        // pinned to zero in ItemInHandRendererMixin rather than derived from the local rotation.
+        // Nothing reaches the server either — LocalPlayer.sendPosition is gated on
+        // isControlledCamera(), which is false while the camera is the driver.
+        //
+        // We used to cancel MouseHandler.turnPlayer here (for a hand-sway problem the pinning
+        // above now handles). That killed the delta before LocalPlayer.turn, which is where
+        // freelook mods hook — leaving it alone is what makes them work while spectating.
         if (driver != null) {
+            // Exact look angles onto the driver entity, replacing what the tracker gave us.
+            // Vanilla ships entity rotation packed into a byte (1.40625° per step) on a 2-tick
+            // interval, then smooths it over 3 InterpolationHandler steps — fine for a mob across
+            // the field, but this entity IS the spectator's camera (Camera.alignWithEntity reads
+            // getViewYRot/getViewXRot off it), so fine aim adjustments stair-stepped and lagged.
+            //
+            // No prev-value bookkeeping needed: ClientLevel.tickNonPassenger calls
+            // setOldPosAndRot() BEFORE each entity's tick, so yRotO/xRotO capture the precise
+            // value we wrote last tick and vanilla's own partial-tick lerp smooths across the
+            // tick at framerate. And running at END_CLIENT_TICK puts this after
+            // ClientLevel.tickEntities (where interpolation writes the packed value) and before
+            // any rendering, so nothing on screen ever reads the quantized angle.
+            //
+            // Display-only, and only on a spectator's client: the driver's own client never gets
+            // this payload, and a spectator sends nothing back (LocalPlayer.sendPosition is gated
+            // on isControlledCamera(), false while the camera is the driver).
+            //
+            // The angles come from SpectatorHudState's easing rather than straight off the payload:
+            // assigning the newest value each tick is right only while packets actually arrive one
+            // per tick, and jitters badly when they don't. See advanceDriverView.
+            //
+            // (The BODY position is applied elsewhere — RemotePlayerBodyMixin, at the head of the
+            // driver entity's own tick. It has to land inside that tick because the walk animations
+            // are computed from the movement it produces; angles have no such constraint, since
+            // nothing derives an animation from them and Camera.alignWithEntity reads yRotO/yRot
+            // after the tick is over.)
+            driver.setYRot(SpectatorHudState.lookYaw());
+            driver.setXRot(SpectatorHudState.lookPitch());
+            driver.setYHeadRot(SpectatorHudState.lookYaw()); // head with the view in third person
+
             lp.snapTo(driver.getX(), driver.getY(), driver.getZ(), driver.getYRot(), driver.getXRot());
 
             // (View bobbing for the spectator is driven in AbstractClientPlayerBobMixin — the driver's

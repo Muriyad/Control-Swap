@@ -2,7 +2,10 @@ package com.controlswap.mixin;
 
 import com.controlswap.ControlSwapMod;
 import com.controlswap.game.GroupManager;
+import com.controlswap.share.TeamHints;
+import com.controlswap.share.TeamMode;
 import com.mojang.brigadier.context.CommandContext;
+import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import com.mojang.brigadier.suggestion.Suggestion;
 import com.mojang.brigadier.suggestion.Suggestions;
 import com.mojang.brigadier.suggestion.SuggestionsBuilder;
@@ -21,6 +24,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Predicate;
 
 /**
  * The one place team-as-player remapping happens. Every vanilla command resolves entity/player
@@ -33,18 +37,35 @@ import java.util.concurrent.CompletableFuture;
  * autofill.
  *
  * <p>Team NAMES are handled at HEAD (the getter throws on an empty result, so a team name — which
- * resolves to no vanilla player — must be substituted before that). Member collapse/expansion is done
- * at RETURN on the real resolved list. {@code getPlayers}/{@code getEntities} pair with their
- * {@code Optional} variants (identical signatures) under one injector each.</p>
+ * resolves to no vanilla player — must be substituted before that). A bare name for a HIDDEN member is
+ * rejected there too, with vanilla's own not-found error: {@code @a} skips those members and autofill
+ * hides them, so the name mustn't be a back door — see {@link GroupManager#isHiddenMemberName}. Member
+ * collapse/expansion is done at RETURN on the real resolved list, which now only ever sees the driver,
+ * a non-member, or a stopped team. The {@code Optional} getters take their own injector because an
+ * empty result is not an error for them: they return nothing rather than throwing.</p>
  */
 @Mixin(EntityArgument.class)
 public abstract class EntityArgumentMixin {
 
-    @Inject(method = {"getPlayers", "getOptionalPlayers"}, at = @At("HEAD"), cancellable = true)
+    @Inject(method = "getPlayers", at = @At("HEAD"), cancellable = true)
     private static void controlswap$playersHead(CommandContext<CommandSourceStack> context, String name,
+            CallbackInfoReturnable<Collection<ServerPlayer>> cir) throws CommandSyntaxException {
+        // Team name first, so a team sharing a member's name still resolves to the body.
+        List<ServerPlayer> team = controlswap$teamTargets(context, name);
+        if (team != null) {
+            cir.setReturnValue(team);
+            return;
+        }
+        if (controlswap$hiddenName(context, name)) throw EntityArgument.NO_PLAYERS_FOUND.create();
+    }
+
+    // The Optional variants exist so an empty result isn't an error — hand back nothing, don't throw.
+    @Inject(method = "getOptionalPlayers", at = @At("HEAD"), cancellable = true)
+    private static void controlswap$optionalPlayersHead(CommandContext<CommandSourceStack> context, String name,
             CallbackInfoReturnable<Collection<ServerPlayer>> cir) {
         List<ServerPlayer> team = controlswap$teamTargets(context, name);
         if (team != null) cir.setReturnValue(team);
+        else if (controlswap$hiddenName(context, name)) cir.setReturnValue(List.of());
     }
 
     @Inject(method = {"getPlayers", "getOptionalPlayers"}, at = @At("RETURN"), cancellable = true)
@@ -54,11 +75,23 @@ public abstract class EntityArgumentMixin {
         if (m != null) cir.setReturnValue(m.resolvePlayers(new ArrayList<>(cir.getReturnValue()), controlswap$root(context)));
     }
 
-    @Inject(method = {"getEntities", "getOptionalEntities"}, at = @At("HEAD"), cancellable = true)
+    @Inject(method = "getEntities", at = @At("HEAD"), cancellable = true)
     private static void controlswap$entitiesHead(CommandContext<CommandSourceStack> context, String name,
+            CallbackInfoReturnable<Collection<? extends Entity>> cir) throws CommandSyntaxException {
+        List<ServerPlayer> team = controlswap$teamTargets(context, name);
+        if (team != null) {
+            cir.setReturnValue(new ArrayList<Entity>(team));
+            return;
+        }
+        if (controlswap$hiddenName(context, name)) throw EntityArgument.NO_ENTITIES_FOUND.create();
+    }
+
+    @Inject(method = "getOptionalEntities", at = @At("HEAD"), cancellable = true)
+    private static void controlswap$optionalEntitiesHead(CommandContext<CommandSourceStack> context, String name,
             CallbackInfoReturnable<Collection<? extends Entity>> cir) {
         List<ServerPlayer> team = controlswap$teamTargets(context, name);
         if (team != null) cir.setReturnValue(new ArrayList<Entity>(team));
+        else if (controlswap$hiddenName(context, name)) cir.setReturnValue(List.of());
     }
 
     @Inject(method = {"getEntities", "getOptionalEntities"}, at = @At("RETURN"), cancellable = true)
@@ -70,9 +103,13 @@ public abstract class EntityArgumentMixin {
 
     @Inject(method = "getPlayer", at = @At("HEAD"), cancellable = true)
     private static void controlswap$playerHead(CommandContext<CommandSourceStack> context, String name,
-            CallbackInfoReturnable<ServerPlayer> cir) {
+            CallbackInfoReturnable<ServerPlayer> cir) throws CommandSyntaxException {
         ServerPlayer team = controlswap$teamSingle(context, name);
-        if (team != null) cir.setReturnValue(team);
+        if (team != null) {
+            cir.setReturnValue(team);
+            return;
+        }
+        if (controlswap$hiddenName(context, name)) throw EntityArgument.NO_PLAYERS_FOUND.create();
     }
 
     @Inject(method = "getPlayer", at = @At("RETURN"), cancellable = true)
@@ -84,9 +121,13 @@ public abstract class EntityArgumentMixin {
 
     @Inject(method = "getEntity", at = @At("HEAD"), cancellable = true)
     private static void controlswap$entityHead(CommandContext<CommandSourceStack> context, String name,
-            CallbackInfoReturnable<Entity> cir) {
+            CallbackInfoReturnable<Entity> cir) throws CommandSyntaxException {
         ServerPlayer team = controlswap$teamSingle(context, name);
-        if (team != null) cir.setReturnValue(team);
+        if (team != null) {
+            cir.setReturnValue(team);
+            return;
+        }
+        if (controlswap$hiddenName(context, name)) throw EntityArgument.NO_ENTITIES_FOUND.create();
     }
 
     @Inject(method = "getEntity", at = @At("RETURN"), cancellable = true)
@@ -96,26 +137,51 @@ public abstract class EntityArgumentMixin {
         if (m != null) cir.setReturnValue(m.resolveSingleEntity(cir.getReturnValue(), controlswap$root(context)));
     }
 
-    // Autofill: for a COLLAPSE/EXPAND command's target argument, hide running-team members and offer
-    // team names instead. We post-process the actual resolved Suggestions (rather than the upstream
-    // getOnlinePlayerNames list) so the rewrite is reliable regardless of how they were built.
+    /**
+     * Autofill: for a COLLAPSE/EXPAND command's target argument, hide running-team members and offer
+     * team names instead. We post-process the actual resolved {@code Suggestions} (rather than the
+     * upstream {@code getOnlinePlayerNames} list) so the rewrite lands regardless of how they were built.
+     *
+     * <p>Suggestions are computed wherever the command tree lives, and for {@code EntityArgument} that
+     * is the CLIENT: it implements {@code listSuggestions} itself, so a client answers {@code /give
+     * <tab>} locally off its own tab list and never asks the server. A remote client has no
+     * {@code GroupManager}, which is why reading the manager here quietly worked for the HOST alone
+     * (integrated server, same JVM) and did nothing for everyone else. So the client branch reads the
+     * pushed {@link TeamHints} instead — same command-mode table on both sides ({@link TeamMode}), so
+     * {@code /msg} and friends keep suggesting real names on every screen.</p>
+     */
     @Inject(method = "listSuggestions", at = @At("RETURN"), cancellable = true)
     private void controlswap$suggest(CommandContext<?> context, SuggestionsBuilder builder,
             CallbackInfoReturnable<CompletableFuture<Suggestions>> cir) {
-        GroupManager m = ControlSwapMod.manager();
-        if (m == null || !m.suggestTeams(controlswap$root(context))) return;
-        cir.setReturnValue(cir.getReturnValue().thenApply(original -> controlswap$withTeams(m, original, builder)));
+        String command = controlswap$root(context);
+        if (TeamMode.forCommand(command) == TeamMode.Mode.SUPPRESS) return;
+
+        Predicate<String> hidden;
+        List<String> teams;
+        if (context.getSource() instanceof CommandSourceStack) { // server-side tree: use live state
+            GroupManager m = ControlSwapMod.manager();
+            if (m == null || !m.suggestTeams(command)) return;
+            hidden = m::isRunningTeamMemberName;
+            teams = m.runningTeamNames();
+        } else { // client-side tree (the usual case): use what the server pushed
+            if (!TeamHints.active()) return;
+            hidden = TeamHints::hidden;
+            teams = TeamHints.teams();
+        }
+        cir.setReturnValue(cir.getReturnValue()
+                .thenApply(original -> controlswap$withTeams(original, builder, hidden, teams)));
     }
 
-    private static Suggestions controlswap$withTeams(GroupManager m, Suggestions original, SuggestionsBuilder builder) {
+    private static Suggestions controlswap$withTeams(Suggestions original, SuggestionsBuilder builder,
+            Predicate<String> hidden, List<String> teams) {
         SuggestionsBuilder rebuilt = builder.restart();
         for (Suggestion s : original.getList()) {
-            if (m.isRunningTeamMemberName(s.getText())) continue; // hide members; keep @-selectors + others
+            if (hidden.test(s.getText())) continue; // hide members; keep @-selectors + others
             if (s.getTooltip() != null) rebuilt.suggest(s.getText(), s.getTooltip());
             else rebuilt.suggest(s.getText());
         }
         String remaining = rebuilt.getRemaining().toLowerCase(Locale.ROOT);
-        for (String team : m.runningTeamNames()) {
+        for (String team : teams) {
             if (team.toLowerCase(Locale.ROOT).startsWith(remaining)) rebuilt.suggest(team);
         }
         return rebuilt.build();
@@ -125,6 +191,16 @@ public abstract class EntityArgumentMixin {
     private static String controlswap$root(CommandContext<?> context) {
         var nodes = context.getNodes();
         return nodes.isEmpty() ? null : nodes.get(0).getNode().getName();
+    }
+
+    /**
+     * True if the argument is a bare NAME for a member team-as-player hides, so the getter must
+     * report nothing found instead of quietly retargeting the body — see
+     * {@link GroupManager#isHiddenMemberName}.
+     */
+    private static boolean controlswap$hiddenName(CommandContext<CommandSourceStack> context, String arg) {
+        GroupManager m = ControlSwapMod.manager();
+        return m != null && m.isHiddenMemberName(controlswap$name(context, arg), controlswap$root(context));
     }
 
     /** The player name a bare (non-@) selector was built from, or null. */

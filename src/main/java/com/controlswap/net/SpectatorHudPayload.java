@@ -23,12 +23,28 @@ import net.minecraft.resources.Identifier;
  * the gamemode the driver is actually in. The spectator's HUD renders as that gamemode
  * ({@code HudSurvivalUnlockMixin}) instead of always survival, so a creative body hides the
  * hearts/hunger/XP and a spectator body shows the spectator HUD.</p>
+ *
+ * <p>{@code yRot}/{@code xRot} are the driver's EXACT look angles. They are on the payload for
+ * the same reason as everything else here — the vanilla value on a spectator's client is not
+ * good enough. {@code ServerEntity.sendChanges} packs entity rotation into a single byte via
+ * {@code Mth.packDegrees} (360/256 = <b>1.40625° per step</b>) and only ships it when the packed
+ * value moves a whole step, on a tracker that runs every 2 ticks for players
+ * ({@code EntityTypes.PLAYER.updateInterval(2)}). A camera locked to that stair-steps through
+ * fine aim adjustments: a slow pan sends nothing until 1.4° has accumulated, then jumps. The
+ * driver's own client sends full floats 20×/s, so the server has the exact value — it just has
+ * no vanilla channel to forward it on. See {@code ControlSwapClient#mirrorDriverToLocal}.</p>
+ *
+ * <p>{@code x}/{@code y}/{@code z} ride along for the same reason, minus the precision problem —
+ * vanilla's delta encoding is plenty precise (1/4096 of a block), it just only runs every 2 ticks.
+ * The camera is the driver's eyes, so that 10 Hz is the whole sense of movement.</p>
  */
 public record SpectatorHudPayload(
         float health, float maxHealth, float absorption,
         int food, float saturation, float exhaustion, int xpLevel, float xpProgress,
         int air, int selectedSlot, int attackTicker, int itemSwapTicker,
-        float jumpScale, boolean blind, int gameMode
+        float jumpScale, boolean blind, int gameMode,
+        float yRot, float xRot,
+        double x, double y, double z
 ) implements CustomPacketPayload {
 
     public static final Type<SpectatorHudPayload> TYPE =
@@ -53,6 +69,11 @@ public record SpectatorHudPayload(
         buf.writeFloat(p.jumpScale);
         buf.writeBoolean(p.blind);
         buf.writeVarInt(p.gameMode);
+        buf.writeFloat(p.yRot);
+        buf.writeFloat(p.xRot);
+        buf.writeDouble(p.x);
+        buf.writeDouble(p.y);
+        buf.writeDouble(p.z);
     }
 
     private static SpectatorHudPayload decode(RegistryFriendlyByteBuf buf) {
@@ -71,9 +92,14 @@ public record SpectatorHudPayload(
         float jumpScale = buf.readFloat();
         boolean blind = buf.readBoolean();
         int gameMode = buf.readVarInt();
+        float yRot = buf.readFloat();
+        float xRot = buf.readFloat();
+        double x = buf.readDouble();
+        double y = buf.readDouble();
+        double z = buf.readDouble();
         return new SpectatorHudPayload(health, maxHealth, absorption, food, saturation, exhaustion,
                 xpLevel, xpProgress, air, selectedSlot, attackTicker, itemSwapTicker,
-                jumpScale, blind, gameMode);
+                jumpScale, blind, gameMode, yRot, xRot, x, y, z);
     }
 
     @Override
