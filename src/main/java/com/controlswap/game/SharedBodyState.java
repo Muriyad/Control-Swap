@@ -78,7 +78,6 @@ public class SharedBodyState {
     public Pose pose = Pose.STANDING;
     public boolean fallFlying = false; // elytra gliding
     public boolean swimming = false;
-    public boolean sneaking = false;
     // Creative/spectator free-flight state, carried so a swap keeps the body flying (or not) exactly
     // as it was — see applyTo for why this must be re-asserted after the gamemode change.
     public boolean flying = false;
@@ -119,7 +118,6 @@ public class SharedBodyState {
         pose = p.getPose();
         fallFlying = p.isFallFlying();
         swimming = p.isSwimming();
-        sneaking = p.isShiftKeyDown();
         flying = p.getAbilities().flying;
 
         dimension = p.level().dimension();
@@ -192,11 +190,16 @@ public class SharedBodyState {
         // flag true on a new driver whose client isn't sprinting leaves it stuck on (the client
         // never sends a "stop", since from its view it never started) — spectators then keep seeing
         // sprint particles and the body gets the sprint speed boost. The new driver's client asserts
-        // its own sprint state within a tick.
-        p.setShiftKeyDown(sneaking);
+        // its own sprint state within a tick. Sneaking is the same kind of flag, so it comes from the
+        // incoming driver's own input rather than the body.
+        boolean crouching = p.getLastClientInput().shift();
+        p.setShiftKeyDown(crouching);
         p.setSwimming(swimming);
         if (fallFlying) p.startFallFlying(); else p.stopFallFlying();
-        if (pose != null) p.setPose(pose);
+        if (pose != null) {
+            boolean derivedFromSneak = pose == Pose.CROUCHING || pose == Pose.STANDING;
+            p.setPose(derivedFromSneak ? (crouching ? Pose.CROUCHING : Pose.STANDING) : pose);
+        }
 
         // Carry the body's free-flight state. A swap runs the incoming driver through
         // GameType.updatePlayerAbilities for the team's gamemode, and CREATIVE deliberately leaves

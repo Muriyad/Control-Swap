@@ -143,7 +143,6 @@ public final class BodyStore {
         t.putString("pose", (s.pose == null ? Pose.STANDING : s.pose).name());
         t.putBoolean("fallFlying", s.fallFlying);
         t.putBoolean("swimming", s.swimming);
-        t.putBoolean("sneaking", s.sneaking);
         if (s.dimension != null) t.putString("dimension", s.dimension.identifier().toString());
         t.putDouble("x", s.x);
         t.putDouble("y", s.y);
@@ -259,7 +258,6 @@ public final class BodyStore {
         }
         s.fallFlying = t.getBooleanOr("fallFlying", false);
         s.swimming = t.getBooleanOr("swimming", false);
-        s.sneaking = t.getBooleanOr("sneaking", false);
         Identifier dim = Identifier.tryParse(t.getStringOr("dimension", ""));
         s.dimension = dim == null ? null : ResourceKey.create(Registries.DIMENSION, dim);
         s.x = t.getDoubleOr("x", 0);
