@@ -5,6 +5,7 @@
   "client": [
     "AbstractClientPlayerBobMixin",
     "BossHealthOverlayMixin",
+    "DeathScreenMixin",
     "FogRendererMixin",
     "GameRendererBlockOutlineMixin",
     "GameRendererHandMixin",

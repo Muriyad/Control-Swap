@@ -74,6 +74,26 @@ public abstract class ItemInHandRendererMixin {
         return player.getViewYRot(partialTick);
     }
 
+    /**
+     * Dip the hands off the bottom of the screen while the driver rows a boat, as vanilla does for
+     * the rower themselves.
+     *
+     * <p>{@code ItemInHandRenderer.tick} drives both hand heights toward 0 whenever
+     * {@code LocalPlayer.isHandsBusy()} — a flag the driver's client sets in its own {@code rideTick}
+     * from its movement keys while riding a boat. It is client-local and never synced, so a
+     * spectator's local player reports false and the driver's item stayed held up mid-row. The server
+     * reconstructs the same condition for the driver (it has both the vehicle and the synced input)
+     * and streams it on the HUD payload; feeding it in here makes the hands drop and rise on exactly
+     * the vanilla ramp, since only the input to vanilla's own animation changed.</p>
+     */
+    @Redirect(method = "tick",
+            at = @At(value = "INVOKE",
+                    target = "Lnet/minecraft/client/player/LocalPlayer;isHandsBusy()Z"))
+    private boolean controlswap$driverHandsBusy(LocalPlayer player) {
+        if (SpectatorHudState.spectating()) return SpectatorHudState.driverHandsBusy();
+        return player.isHandsBusy();
+    }
+
     @Redirect(method = "renderPlayerArm",
             at = @At(value = "INVOKE",
                     target = "Lnet/minecraft/client/renderer/entity/EntityRenderDispatcher;getPlayerRenderer(Lnet/minecraft/client/player/AbstractClientPlayer;)Lnet/minecraft/client/renderer/entity/player/AvatarRenderer;"))

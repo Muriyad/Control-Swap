@@ -4,8 +4,10 @@ import com.controlswap.mixin.CooldownInstanceAccessor;
 import com.controlswap.mixin.ItemCooldownsAccessor;
 import com.controlswap.mixin.PlayerSleepAccessor;
 import com.controlswap.net.BodyCooldownsPayload;
+import com.controlswap.net.BodySleepPayload;
 import com.controlswap.net.BossFacesPayload;
 import com.controlswap.net.CountdownSettingPayload;
+import com.controlswap.net.DriverDeathPayload;
 import com.controlswap.net.SwapCountdownPayload;
 import com.controlswap.net.TeamHintsPayload;
 import com.controlswap.share.TeamMode;
@@ -26,6 +28,7 @@ import net.minecraft.network.protocol.game.ClientboundSetCameraPacket;
 import net.minecraft.network.protocol.game.ClientboundSetPassengersPacket;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.util.Mth;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.effect.MobEffectInstance;
@@ -43,8 +46,10 @@ import net.minecraft.world.entity.TamableAnimal;
 import net.minecraft.world.entity.ai.Brain;
 import net.minecraft.world.entity.ai.memory.MemoryModuleType;
 import net.minecraft.world.entity.animal.equine.AbstractHorse;
+import net.minecraft.world.entity.player.Input;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.entity.projectile.throwableitemprojectile.ThrownEnderpearl;
+import net.minecraft.world.entity.vehicle.boat.AbstractBoat;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.block.BedBlock;
@@ -351,7 +356,10 @@ public class GroupManager {
             if (g.running && !p.getUUID().equals(g.currentDriver())) {
                 g.reseatTicks.put(p.getUUID(), RESEAT_TICKS);
             }
-            if (g.running) g.lastCooldownSig = -1L; // fresh client — resend the body's cooldowns
+            if (g.running) {
+                g.lastCooldownSig = -1L; // fresh client — resend the body's cooldowns
+                g.lastDriverSleep = -1;  // ...and the body's sleep timer
+            }
         }
     }
 
@@ -384,6 +392,14 @@ public class GroupManager {
         else if (g.bodyEnder == null) seedEnder(g, driver);
         g.body.captureFrom(driver); // non-inventory body state (health/food/xp/effects/pos)
 
+        // The body starts in whatever gamemode the first driver is already playing in, rather than
+        // forcing the team's stored one (which for a brand-new team is just SURVIVAL). Starting is
+        // the one moment the team has no opinion yet — a creative build session, an adventure map's
+        // preset mode — so take it from the player who is about to become the body. From here on the
+        // usual rules apply: every later driver inherits this, and an external /gamemode on the live
+        // driver overwrites it (onGameModeChange).
+        g.gamemode = driver.gameMode.getGameModeForPlayer();
+
         for (UUID u : g.order) {
             ServerPlayer p = server.getPlayerList().getPlayer(u);
             if (p == null) continue;
@@ -397,6 +413,7 @@ public class GroupManager {
         refreshTab(g);           // push team-colored names + team sort order to the tab list
         lockSpectators(g, driver);
         sweepAllPets(g, driver); // one exhaustive pass: pool every member's pets and seed the index
+        save(); // persist the gamemode we just adopted from the first driver
         broadcast(g, Component.literal("Game started. Driver: " + name(driver)).withStyle(ChatFormatting.GREEN));
     }
 
@@ -407,7 +424,7 @@ public class GroupManager {
         for (UUID u : g.order) {
             ServerPlayer p = server.getPlayerList().getPlayer(u);
             if (p == null) continue;
-            p.closeContainer(); // return any cursor-held item to the shared inventory
+            closeContainerIfOpen(p); // return any cursor-held item to the shared inventory
             p.setCamera(p);
             setMode(p, g.gamemode); // the whole team plays in the team's gamemode while stopped
             p.containerMenu.broadcastFullState();
@@ -493,18 +510,29 @@ public class GroupManager {
                 continue;
             }
 
+            // Who would actually take over — the next ELIGIBLE member (skipping offline, benched and
+            // respawn-screen members), the same rule swap() uses. Resolved once here and handed to
+            // everything below that needs it (countdown, boss bar) instead of three separate walks.
+            ServerPlayer next = firstOnlineFrom(g, g.currentIndex + 1);
+            if (next == driver) next = null;
+
             // The driver is sitting on the respawn screen: the shared body is dead, so there is
             // nothing to hand over. Hold the turn until they respawn (which re-seeds the body)
             // rather than swapping a corpse onto the next member — that would apply 0 health to
             // them, killing them on the spot, and then the member after that, and so on.
             boolean respawning = awaitingRespawn(driver);
-            if (!respawning) {
+            // Likewise hold it when the driver is the ONLY eligible member (everyone else offline,
+            // benched, or dead): the swap would hand the body straight back to them, so counting
+            // down to it just churns the boss bar and burns the turn a solo player is in the middle
+            // of. The timer is held, not reset — whoever comes back resumes the turn where it left off.
+            boolean alone = next == null;
+            if (!respawning && !alone) {
                 g.timer--;
                 if (g.timer <= 0) {
                     swap(g);
                     continue;
                 }
-                sendCountdown(g, driver);
+                sendCountdown(g, driver, next);
             }
 
             // Restart-resume: keep trying to re-seat the driver on the persisted vehicle until it
@@ -515,9 +543,28 @@ public class GroupManager {
                 if (g.resumeMountTicks == 0) g.pendingVehicleId = null; // gave up — vehicle gone
             }
 
+            // While the body is dead its team's spectators show the same death screen the driver is
+            // looking at. Sent on the death itself and then a few times a second, so a member who
+            // joins or respawns mid-death picks it up too (see DriverDeathPayload). Ahead of the HUD
+            // payload below, because the client waits for this text before opening the screen the
+            // HUD payload's `dead` flag asks for.
+            if (respawning && (!g.driverWasDead || hudTick % 10 == 0)) sendDeathInfo(g, driver);
+            g.driverWasDead = respawning;
+
             enforce(g, driver);
             sendBodyCooldowns(g, driver);
-            updateBossBar(g, driver, respawning);
+            sendDriverSleep(g, driver);
+            updateBossBar(g, driver, next, respawning, alone);
+        }
+    }
+
+    /** Push the dead body's death message to every other member, for their spectator death screen. */
+    private void sendDeathInfo(Group g, ServerPlayer driver) {
+        DriverDeathPayload payload = new DriverDeathPayload(driver.getCombatTracker().getDeathMessage());
+        for (UUID u : g.order) {
+            if (u.equals(driver.getUUID())) continue;
+            ServerPlayer p = server.getPlayerList().getPlayer(u);
+            if (p != null) ServerPlayNetworking.send(p, payload);
         }
     }
 
@@ -658,6 +705,7 @@ public class GroupManager {
         g.lastVehicleId = vehicleId;
         updateJumpCharge(g, driver, vehicle);
         updateHandTickers(g, driver);
+        updatePortalEffect(g, driver);
         for (UUID u : g.order) {
             if (u.equals(driver.getUUID())) continue;
             ServerPlayer p = server.getPlayerList().getPlayer(u);
@@ -758,6 +806,31 @@ public class GroupManager {
             g.jumpRidingScale = 0f;
         }
         g.jumpHeld = held;
+    }
+
+    /**
+     * Replay the driver's nether-portal overlay ramp for the spectator HUD.
+     *
+     * <p>The swirling full-screen portal texture is drawn by {@code Hud.extractCameraOverlays} from
+     * {@code LocalPlayer.portalEffectIntensity}, which the driver's own client builds in
+     * {@code handlePortalTransitionEffect} off its own portal collision — a purely local value that
+     * never reaches anyone else, so a spectator watching the body walk into a portal saw nothing at
+     * all. We rerun vanilla's ramp verbatim: <b>+0.0125</b> per tick inside (so a full fade takes 80
+     * ticks, exactly the survival portal wait) and <b>−0.05</b> per tick outside, clamped to 0..1.</p>
+     *
+     * <p>"Inside this tick" can't be read off the server's own
+     * {@code PortalProcessor.isInsidePortalThisTick()}: {@code Entity.handlePortal} consumes and
+     * clears that flag during the entity tick, and this runs at END_SERVER_TICK. {@code portalTime}
+     * is the durable form of the same fact — it rises on a tick spent inside and decays otherwise —
+     * so a rise since last tick is the signal. A missing processor reads as 0, which is also what
+     * happens the moment the body is teleported through (vanilla's client ramps down there too).</p>
+     */
+    private void updatePortalEffect(Group g, ServerPlayer driver) {
+        int portalTime = driver.portalProcess != null ? driver.portalProcess.getPortalTime() : 0;
+        boolean inside = portalTime > g.lastPortalTime;
+        g.lastPortalTime = portalTime;
+        float delta = inside ? 0.0125f : (g.portalIntensity > 0f ? -0.05f : 0f);
+        g.portalIntensity = Mth.clamp(g.portalIntensity + delta, 0f, 1f);
     }
 
     /**
@@ -889,8 +962,53 @@ public class GroupManager {
                 driver.getYRot(), driver.getXRot(),
                 // And the body position, for the same 2-tick reason. This runs at END_SERVER_TICK,
                 // after the entity ticks, so it's the authoritative post-tick position.
-                driver.getX(), driver.getY(), driver.getZ());
+                driver.getX(), driver.getY(), driver.getZ(),
+                rowingBoat(driver), driver.getSleepTimer(), !driver.isAlive(), g.portalIntensity);
         ServerPlayNetworking.send(spectator, payload);
+    }
+
+    /**
+     * Push the body's sleep timer to the live driver when it changes. Their own client counts its own
+     * copy up from 0 (it is never synced), which restarted the fade-to-black from fully bright on
+     * every handoff into an already-sleeping body. See {@link BodySleepPayload}.
+     */
+    private void sendDriverSleep(Group g, ServerPlayer driver) {
+        int sleep = driver.getSleepTimer();
+        if (sleep == g.lastDriverSleep) return;
+        g.lastDriverSleep = sleep;
+        ServerPlayNetworking.send(driver, new BodySleepPayload(sleep));
+    }
+
+    /**
+     * Close {@code p}'s open container, but only when there is something to close.
+     *
+     * <p>{@code ServerPlayer.closeContainer} sends {@code ClientboundContainerClosePacket}
+     * unconditionally, and the client answers it with {@code LocalPlayer.clientSideCloseContainer} →
+     * <b>{@code Gui.setScreen(null)}</b> — which tears down whatever screen is up, <em>including the
+     * chat box</em>. Since a swap closes the outgoing driver's container purely to return a
+     * cursor-held item to the shared inventory, firing it at someone who has no container open (the
+     * normal case) did nothing but eat the sentence they were typing. Skip the packet unless a real
+     * container is open, or an item is actually being carried on the cursor — which can only be true
+     * with an inventory screen open, never with the chat.</p>
+     */
+    private static void closeContainerIfOpen(ServerPlayer p) {
+        if (p.containerMenu != p.inventoryMenu || !p.containerMenu.getCarried().isEmpty()) {
+            p.closeContainer();
+        }
+    }
+
+    /**
+     * Whether the driver's hands are busy rowing, i.e. whether the first-person hand should be
+     * lowered off the bottom of the screen. This is {@code LocalPlayer.handsBusy}, rebuilt: that flag
+     * is written in the driver's own {@code rideTick} from their movement keys and never leaves their
+     * client, so a spectator's copy is always false and the held item stayed up mid-row. Both halves
+     * of the vanilla condition ARE known server-side — the vehicle, and the movement input (synced as
+     * {@code Input} on the player-input packet) — so the same test reproduces it exactly.
+     */
+    private static boolean rowingBoat(ServerPlayer driver) {
+        if (!(driver.getControlledVehicle() instanceof AbstractBoat)) return false;
+        Input in = driver.getLastClientInput();
+        return in.left() || in.right() || in.forward() || in.backward();
     }
 
     public void swap(Group g) {
@@ -928,7 +1046,7 @@ public class GroupManager {
             bed = old.getSleepingPos().orElse(null);
             sleepCounter = ((PlayerSleepAccessor) old).controlswap$getSleepCounter();
             if (old.isSleeping()) old.stopSleeping(); // the outgoing player leaves the bed...
-            old.closeContainer(); // return any cursor-held item to the shared inventory
+            closeContainerIfOpen(old); // return any cursor-held item to the shared inventory
             // Never snapshot a corpse. A driver forced off the wheel while on the respawn screen
             // (benched, or the sole eligible member logging back out) would otherwise write 0
             // health into the body and kill whoever takes over; keep the last live snapshot, and
@@ -966,9 +1084,28 @@ public class GroupManager {
             ((PlayerSleepAccessor) next).controlswap$setSleepCounter(sleepCounter);
             // startSleeping (unlike startSleepInBed) doesn't refresh the level's sleeping tally.
             next.level().updateSleepingPlayerList();
+            // ...and it moves the body with a bare setPos, which the applyTo teleport above is about
+            // to undo. That teleport left an unacknowledged position pending on the connection, and
+            // when the client's ack lands (a tick or more later) handleAcceptTeleportPacket absSnapTo's
+            // the player back to it — the spot BESIDE the bed, since the capture was taken after the
+            // outgoing driver had already been stood up out of it (stopSleepInBed moves them to
+            // findStandUpPosition). The result was a body lying asleep on the floor next to the bed.
+            // Re-issue the teleport at the bed itself so the pending position IS the bed: same
+            // coordinates startSleeping just used (LivingEntity.setPosToBed).
+            next.connection.teleport(bed.getX() + 0.5, bed.getY() + 0.6875, bed.getZ() + 0.5,
+                    next.getYRot(), next.getXRot());
         }
         transferEnderPearls(old, next); // pearls teleport their owner — keep them on the body
         g.lastCooldownSig = -1L; // applyTo re-applied cooldowns (+ a vanilla packet to next) — force a resend to fix next's sweep
+        // The carried sleep timer is usually the SAME number the outgoing driver was last sent, so
+        // the change check would swallow it — and it is exactly the incoming driver, whose own client
+        // starts counting from 0, who has to hear it. Force one.
+        g.lastDriverSleep = -1;
+        // The portal ramp itself carries (same body, same portal), but its "inside this tick" probe
+        // is a rise in the DRIVER's portalTime, and the incoming one starts a fresh PortalProcessor
+        // at 0 — leaving the old high-water mark would read as "left the portal" and fade the overlay
+        // back out while the body is still standing in it.
+        g.lastPortalTime = 0;
         g.timer = g.periodTicks;
         lockSpectators(g, next);
         if (aggro != null) transferAggro(aggro, old, next);
@@ -1255,6 +1392,7 @@ public class GroupManager {
         Group g = groupOf(p.getUUID());
         if (g == null || !g.running) return;
         g.lastCooldownSig = -1L; // respawn rebuilds the client — resend the body's cooldowns
+        g.lastDriverSleep = -1;  // ...and the body's sleep timer
         if (p.getUUID().equals(g.currentDriver())) {
             // The respawned driver is the live body again. Respawn rebuilds the player
             // entity (fresh inventory object), so re-seed the body from whatever vanilla
@@ -1494,16 +1632,16 @@ public class GroupManager {
      * "swap off" countdown, the incoming one hears "swap on". Nobody else is involved, so nobody else
      * is sent anything.
      *
-     * <p>Called only on ticks where the timer actually moved, so a turn held on the respawn screen
-     * doesn't beep — the countdown then resumes with the timer, staying in step with the boss bar.
-     * Whether the beep is audible is the recipient's own setting, decided client-side.</p>
+     * <p>Called only on ticks where the timer actually moved, so a turn held on the respawn screen —
+     * or held because the driver is the only eligible member — doesn't beep; the countdown then
+     * resumes with the timer, staying in step with the boss bar. Whether the beep is audible is the
+     * recipient's own setting, decided client-side.</p>
+     *
+     * @param next the member who would take over, never null (the caller only ticks the timer when
+     *             there is one).
      */
-    private void sendCountdown(Group g, ServerPlayer driver) {
+    private void sendCountdown(Group g, ServerPlayer driver, ServerPlayer next) {
         if (g.timer % 20 != 0 || g.timer > COUNTDOWN_SECONDS * 20) return;
-        // Same "who's actually next" rule the boss bar uses; null means the driver is the only
-        // eligible member, so no swap is coming and there is nothing to count down to.
-        ServerPlayer next = firstOnlineFrom(g, g.currentIndex + 1);
-        if (next == null || next == driver) return;
 
         int secondsLeft = g.timer / 20;
         ServerPlayNetworking.send(driver, new SwapCountdownPayload(false, secondsLeft));
@@ -1557,20 +1695,23 @@ public class GroupManager {
         return names;
     }
 
-    private void updateBossBar(Group g, ServerPlayer driver, boolean driverRespawning) {
-        // Show the player who will ACTUALLY take over next — i.e. the next ELIGIBLE member (skipping
-        // anyone disconnected, benched, or sitting on the respawn screen), matching what swap()
-        // picks. Falls back to "—" only when the driver is the sole eligible member.
-        ServerPlayer next = firstOnlineFrom(g, g.currentIndex + 1);
-        if (next == driver) next = null;
+    /**
+     * @param next the member who will ACTUALLY take over — the next ELIGIBLE one (skipping anyone
+     *             disconnected, benched, or on the respawn screen), matching what swap() picks, or
+     *             null when the driver is the sole eligible member. Resolved by the caller.
+     */
+    private void updateBossBar(Group g, ServerPlayer driver, ServerPlayer next,
+                               boolean driverRespawning, boolean alone) {
         int secs = Math.max(0, g.timer / 20);
         // FACE_SLOT is two spaces reserved before each name; the client draws the player face
         // over them (BossHealthOverlayMixin), giving "<face><name>  ->  <face><name>  <time>s".
         String nextName = next != null ? name(next) : "—";
-        // While the driver is on the respawn screen the turn is held (see tick), so say so in the
-        // slot where the countdown normally sits instead of showing a frozen timer.
+        // Both cases where the turn is HELD rather than counting down (see tick) say so in the slot
+        // where the countdown normally sits, instead of showing a frozen timer as if it were live.
         Component tail = driverRespawning
                 ? Component.literal("  respawning...").withStyle(ChatFormatting.RED)
+                : alone
+                ? Component.literal("  paused").withStyle(ChatFormatting.GRAY)
                 : Component.literal("  " + secs + "s").withStyle(ChatFormatting.YELLOW);
         Component t = Component.literal(FACE_SLOT + name(driver))
                         .withStyle(driverRespawning ? ChatFormatting.RED : ChatFormatting.GREEN)

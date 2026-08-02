@@ -207,6 +207,44 @@ public final class SpectatorHudState {
         return mode != null ? mode : GameType.SURVIVAL;
     }
 
+    /**
+     * True while the driver is rowing a boat, i.e. while the first-person hand should be dipped off
+     * the bottom of the screen. Vanilla drives that from {@code LocalPlayer.handsBusy}, which is set
+     * from the local player's own input and so is permanently false on a spectator's client — the
+     * server rebuilds it for the driver and streams it ({@code GroupManager.rowingBoat}).
+     */
+    public static boolean driverHandsBusy() {
+        SpectatorHudPayload p = current();
+        return p != null && p.handsBusy();
+    }
+
+    /**
+     * The driver's sleep timer ({@code Player.sleepCounter}), 0 when awake. Mirrored onto the local
+     * player each tick so vanilla's own fade-to-black sleep overlay renders for the spectator too —
+     * it reads {@code mc.player.getSleepTimer()}, and a spectator's is always 0.
+     */
+    public static int driverSleepTicks() {
+        SpectatorHudPayload p = current();
+        return p == null ? 0 : p.sleepTicks();
+    }
+
+    /** True while the driver is dead and sitting on the respawn screen (the team's turn is held). */
+    public static boolean driverDead() {
+        SpectatorHudPayload p = current();
+        return p != null && p.dead();
+    }
+
+    /**
+     * The driver's nether-portal overlay ramp, 0..1 — vanilla's
+     * {@code LocalPlayer.portalEffectIntensity}, which is built on the driver's own client from its
+     * own portal collision and never synced, so the server replays it
+     * ({@code GroupManager.updatePortalEffect}) and it is mirrored onto the local player.
+     */
+    public static float driverPortalIntensity() {
+        SpectatorHudPayload p = current();
+        return p == null ? 0f : p.portalIntensity();
+    }
+
     /** True when the local player is an active Control Swap spectator whose driver flagged blindness. */
     public static boolean blindActive() {
         Minecraft mc = Minecraft.getInstance();

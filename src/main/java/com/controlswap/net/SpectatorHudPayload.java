@@ -37,6 +37,24 @@ import net.minecraft.resources.Identifier;
  * <p>{@code x}/{@code y}/{@code z} ride along for the same reason, minus the precision problem —
  * vanilla's delta encoding is plenty precise (1/4096 of a block), it just only runs every 2 ticks.
  * The camera is the driver's eyes, so that 10 Hz is the whole sense of movement.</p>
+ *
+ * <p>{@code handsBusy} is the boat-rowing hand dip. Vanilla lowers both hands off the bottom of the
+ * screen while a boat is being rowed, driven by {@code LocalPlayer.handsBusy} — a purely client-local
+ * flag set from the driver's own movement input in {@code rideTick}, never synced. The server can
+ * rebuild it exactly (the input IS synced, and the vehicle is known), so it does.</p>
+ *
+ * <p>{@code sleepTicks} is the driver's {@code Player.sleepCounter}, which drives vanilla's
+ * fade-to-black sleep overlay ({@code Hud.extractSleepOverlay} reads the local player's
+ * {@code getSleepTimer()}). It is server-only state, so a spectator's own is always 0 and their screen
+ * never darkened while the body slept.</p>
+ *
+ * <p>{@code dead} is true while the driver is on the respawn screen. Spectators open a death screen of
+ * their own for it (with the respawn button locked — it isn't their body to respawn); the message
+ * comes separately on {@link DriverDeathPayload}.</p>
+ *
+ * <p>{@code portalIntensity} is the nether-portal overlay ramp (0..1), rebuilt server-side for the
+ * same reason as {@code handsBusy}: {@code LocalPlayer.portalEffectIntensity} is computed on the
+ * driver's own client from its own portal collision and never leaves it.</p>
  */
 public record SpectatorHudPayload(
         float health, float maxHealth, float absorption,
@@ -44,7 +62,8 @@ public record SpectatorHudPayload(
         int air, int selectedSlot, int attackTicker, int itemSwapTicker,
         float jumpScale, boolean blind, int gameMode,
         float yRot, float xRot,
-        double x, double y, double z
+        double x, double y, double z,
+        boolean handsBusy, int sleepTicks, boolean dead, float portalIntensity
 ) implements CustomPacketPayload {
 
     public static final Type<SpectatorHudPayload> TYPE =
@@ -74,6 +93,10 @@ public record SpectatorHudPayload(
         buf.writeDouble(p.x);
         buf.writeDouble(p.y);
         buf.writeDouble(p.z);
+        buf.writeBoolean(p.handsBusy);
+        buf.writeVarInt(p.sleepTicks);
+        buf.writeBoolean(p.dead);
+        buf.writeFloat(p.portalIntensity);
     }
 
     private static SpectatorHudPayload decode(RegistryFriendlyByteBuf buf) {
@@ -97,9 +120,14 @@ public record SpectatorHudPayload(
         double x = buf.readDouble();
         double y = buf.readDouble();
         double z = buf.readDouble();
+        boolean handsBusy = buf.readBoolean();
+        int sleepTicks = buf.readVarInt();
+        boolean dead = buf.readBoolean();
+        float portalIntensity = buf.readFloat();
         return new SpectatorHudPayload(health, maxHealth, absorption, food, saturation, exhaustion,
                 xpLevel, xpProgress, air, selectedSlot, attackTicker, itemSwapTicker,
-                jumpScale, blind, gameMode, yRot, xRot, x, y, z);
+                jumpScale, blind, gameMode, yRot, xRot, x, y, z,
+                handsBusy, sleepTicks, dead, portalIntensity);
     }
 
     @Override

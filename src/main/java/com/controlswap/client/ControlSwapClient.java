@@ -3,9 +3,12 @@ package com.controlswap.client;
 import com.controlswap.client.mixin.LivingEntityUseAccessor;
 import com.controlswap.client.mixin.LocalPlayerJumpAccessor;
 import com.controlswap.mixin.LivingEntityTickerAccessor;
+import com.controlswap.mixin.PlayerSleepAccessor;
 import com.controlswap.net.BodyCooldownsPayload;
+import com.controlswap.net.BodySleepPayload;
 import com.controlswap.net.BossFacesPayload;
 import com.controlswap.net.CountdownSettingPayload;
+import com.controlswap.net.DriverDeathPayload;
 import com.controlswap.net.SpectatorHudPayload;
 import com.controlswap.net.SwapCountdownPayload;
 import com.controlswap.net.TeamHintsPayload;
@@ -16,8 +19,12 @@ import net.fabricmc.api.Environment;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
+import net.minecraft.client.gui.screens.DeathScreen;
 import net.minecraft.client.player.LocalPlayer;
+import net.minecraft.client.resources.sounds.SimpleSoundInstance;
 import net.minecraft.core.BlockPos;
+import net.minecraft.network.chat.Component;
+import net.minecraft.sounds.SoundEvents;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.ai.attributes.AttributeInstance;
@@ -61,6 +68,21 @@ public class ControlSwapClient implements ClientModInitializer {
                 (payload, context) -> TeamHints.update(payload.teams(), payload.members()));
         ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> TeamHints.clear());
 
+        // The death message for a body whose driver is on the respawn screen — the text for the
+        // spectator death screen opened in updateDeathScreen. Resent while the body is dead, so a
+        // late joiner gets it too; the open/close state itself rides on the HUD payload.
+        ClientPlayNetworking.registerGlobalReceiver(DriverDeathPayload.TYPE,
+                (payload, context) -> context.client().execute(() -> csDeathCause = payload.cause()));
+
+        // The body's sleep timer, for the DRIVER. sleepCounter is server-only and every client counts
+        // its own up from 0, so taking over a body that has already been asleep for a while restarted
+        // the fade-to-black from fully bright. Spectators get the same number on the HUD payload.
+        ClientPlayNetworking.registerGlobalReceiver(BodySleepPayload.TYPE,
+                (payload, context) -> context.client().execute(() -> {
+                    LocalPlayer lp = context.client().player;
+                    if (lp != null) ((PlayerSleepAccessor) lp).controlswap$setSleepCounter(payload.ticks());
+                }));
+
         // One beep of the pre-swap countdown. Whether it plays is decided HERE, not server-side:
         // the toggles are personal client settings (ModMenu / ClientConfig), so the server sends the
         // beep to the two players involved and lets each one's config have the final say.
@@ -90,6 +112,10 @@ public class ControlSwapClient implements ClientModInitializer {
         // client-side these never tick damage/starvation, and the server re-asserts the spectator's
         // real values on swap, so nothing leaks server-side.
         ClientTickEvents.END_CLIENT_TICK.register(ControlSwapClient::mirrorDriverToLocal);
+
+        // Open/close the spectator's own death screen with the body's death. Registered after the
+        // mirror so it reads the state that tick's payload just installed.
+        ClientTickEvents.END_CLIENT_TICK.register(ControlSwapClient::updateDeathScreen);
 
         // The driver's eased view is advanced at the START of the tick, not the end: the body
         // write happens inside the driver entity's own tick (RemotePlayerBodyMixin), which is long
@@ -130,6 +156,11 @@ public class ControlSwapClient implements ClientModInitializer {
     // different driver snaps instead of sweeping the camera across the two players' aim.
     private static int csLookDriverId = -1;
 
+    // Last portal ramp value we wrote onto the local player, kept so the next tick has a correct
+    // "previous" for vanilla's partial-tick lerp — the field itself is not safe to read back, since
+    // the local player's own tick rewrites it every tick.
+    private static float csPortalIntensity;
+
     private static void mirrorDriverToLocal(net.minecraft.client.Minecraft mc) {
         LocalPlayer lp = mc.player;
         if (!SpectatorHudState.spectating()) {
@@ -142,12 +173,24 @@ public class ControlSwapClient implements ClientModInitializer {
                 LivingEntityUseAccessor use = (LivingEntityUseAccessor) lp;
                 use.controlswap$setUseItem(ItemStack.EMPTY);
                 use.controlswap$setUseItemRemaining(0);
+                // Same reason for the two mirrored screen overlays below — both are written straight
+                // onto the local player and nothing server-side resets them when spectating ends.
+                //
+                // The sleep timer is cleared ONLY if the local player isn't in a bed: the usual way a
+                // stint ends is a handoff, and if the body is asleep the incoming driver is now in
+                // that bed with the carried timer (BodySleepPayload) already installed. Zeroing it
+                // here would wipe exactly the value the swap went to the trouble of carrying, and
+                // their client would fade in again from bright.
+                if (!lp.isSleeping()) ((PlayerSleepAccessor) lp).controlswap$setSleepCounter(0);
+                lp.portalEffectIntensity = 0f;
+                lp.oPortalEffectIntensity = 0f;
             }
             wasSpectating = false;
             csWasUsing = false;
             csUseRemaining = 0;
             csUseLastCount = 0;
             csUseLastItem = ItemStack.EMPTY;
+            csPortalIntensity = 0f;
             return;
         }
         wasSpectating = true;
@@ -227,6 +270,31 @@ public class ControlSwapClient implements ClientModInitializer {
         // Mount jump bar fill: the charge is client-local on the driver, so the server replays
         // it from their synced jump input (GroupManager.updateJumpCharge) and streams the scale.
         ((LocalPlayerJumpAccessor) lp).controlswap$setJumpRidingScale(p.jumpScale());
+
+        // Sleep fade-to-black. Hud.extractSleepOverlay dims the whole screen from the LOCAL player's
+        // getSleepTimer(), which for a spectator is always 0 — so the body could climb into a bed and
+        // the people watching through its eyes saw nothing happen. sleepCounter is server-only state
+        // (never synced for remote players), so mirror the driver's straight onto the local player and
+        // vanilla draws the ramp itself. Both directions come free: the same counter keeps running up
+        // to 110 after waking, which is what fades the screen back in.
+        ((PlayerSleepAccessor) lp).controlswap$setSleepCounter(p.sleepTicks());
+
+        // Nether-portal overlay. Hud.extractCameraOverlays lerps the LOCAL player's
+        // oPortalEffectIntensity -> portalEffectIntensity and blits the portal sprite over the whole
+        // screen; both are built in LocalPlayer.handlePortalTransitionEffect from that client's OWN
+        // portal collision, which a camera-locked spectator never has (their body is snapped onto the
+        // driver rather than moved into the blocks). The server replays the ramp instead. We keep our
+        // own previous value rather than reading the field back, because the local player's own tick
+        // has already dragged it down by vanilla's -0.05 "leaving a portal" step before we get here.
+        float portal = p.portalIntensity();
+        lp.oPortalEffectIntensity = csPortalIntensity;
+        lp.portalEffectIntensity = portal;
+        // Vanilla plays this once, on the rising edge off zero, on the client that enters the portal.
+        if (portal > 0f && csPortalIntensity == 0f) {
+            mc.getSoundManager().play(SimpleSoundInstance.forLocalAmbience(
+                    SoundEvents.PORTAL_TRIGGER, lp.getRandom().nextFloat() * 0.4f + 0.8f, 0.25f));
+        }
+        csPortalIntensity = portal;
 
         // XP: never synced for remote players — mirror from the payload, and mimic vanilla's
         // "show the XP bar for 100 ticks after it changes" by bumping the same start-tick field
@@ -346,6 +414,47 @@ public class ControlSwapClient implements ClientModInitializer {
             lp.swingTime = driver.swingTime;
             lp.oAttackAnim = driver.oAttackAnim;
             lp.attackAnim = driver.attackAnim;
+        }
+    }
+
+    // The body's last death message, off DriverDeathPayload — the text for the screen below. Null
+    // until one arrives (DeathScreen takes a nullable cause and simply omits the line).
+    private static Component csDeathCause;
+    // Whether the death screen currently up is OURS, so we only ever close one we opened.
+    private static boolean csDeathScreenOpen;
+
+    /**
+     * Show the spectator the body's death screen, with the respawn button locked ({@code
+     * DeathScreenMixin}).
+     *
+     * <p>When the driver dies the team's turn is held until they click through their own respawn
+     * screen, and everyone else keeps looking through the corpse's eyes with no hint of why the game
+     * stopped. Vanilla can't do this by itself: the death screen is opened from
+     * {@code ClientboundPlayerCombatKillPacket}, which is sent only to the player who died. So the
+     * server flags the state on the HUD payload and we open the real screen here — same widget, same
+     * death message, same look — and close it again when the body comes back.</p>
+     *
+     * <p>Respawning stays the driver's to do, hence the locked button; see {@code DeathScreenMixin}.
+     * The screen is only ever ours to close, hence the flag: a spectator can't die, so any death
+     * screen while spectating is one of these, but the flag also survives the case where the player
+     * left via the title-screen button.</p>
+     */
+    private static void updateDeathScreen(net.minecraft.client.Minecraft mc) {
+        boolean want = SpectatorHudState.spectating() && SpectatorHudState.driverDead();
+        if (want) {
+            // Wait for the message before opening: DeathScreen bakes it in at construction, and the
+            // two packets can land a client tick apart. The server sends the message on the death
+            // edge, so this costs at most a tick, and pairing the screen with the cause is what lets
+            // the cause be dropped on close (never showing the PREVIOUS death's line).
+            if (!csDeathScreenOpen && mc.player != null && csDeathCause != null) {
+                boolean hardcore = mc.level != null && mc.level.getLevelData().isHardcore();
+                mc.gui.setScreen(new DeathScreen(csDeathCause, hardcore, mc.player));
+                csDeathScreenOpen = true;
+            }
+        } else {
+            if (csDeathScreenOpen && mc.gui.screen() instanceof DeathScreen) mc.gui.setScreen(null);
+            csDeathScreenOpen = false;
+            csDeathCause = null;
         }
     }
 

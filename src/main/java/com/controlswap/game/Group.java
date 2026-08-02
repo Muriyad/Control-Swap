@@ -92,6 +92,27 @@ public class Group {
     public transient int pendingAbortTick = -1; // ABORT seen, waiting to see if a START follows (retarget)
     public transient int lastUseTick = -100; // driver.tickCount of the last right-click interaction
 
+    // Whether the driver was on the respawn screen last tick, so the death message behind the
+    // spectators' death screen (DriverDeathPayload) is sent on the death itself and not only on the
+    // periodic resend. Runtime only.
+    public transient boolean driverWasDead = false;
+
+    // Body sleep timer as last pushed to the live driver (BodySleepPayload). sleepCounter is
+    // server-only, so a driver taking over a body that is already asleep would otherwise restart the
+    // fade-to-black from bright. -1 forces a resend (a swap: the carried value usually EQUALS what
+    // the previous driver was last sent, and it's the new one who has never seen it). Runtime only.
+    public transient int lastDriverSleep = -1;
+
+    // Server-side replay of the driver's nether-portal overlay ramp, streamed to spectators.
+    // LocalPlayer.portalEffectIntensity is computed on the driver's own client from its own portal
+    // collision and never synced, so we rerun the same +0.0125/-0.05 per-tick ramp here.
+    // lastPortalTime is the driver's PortalProcessor.getPortalTime() as of last tick: it only RISES
+    // on a tick the entity was actually inside the portal, which is the "inside this tick" signal
+    // the server's own copy of the flag can't give us (handlePortal consumes it during the entity
+    // tick, long before END_SERVER_TICK). Runtime only.
+    public transient float portalIntensity = 0f;
+    public transient int lastPortalTime = 0;
+
     // Signature of the body's item-cooldown SET (groups + their totals) as last streamed to members.
     // We only resend BodyCooldownsPayload when this changes — a cooldown added/removed — and let each
     // client tick its own ItemCooldowns down between updates (vanilla's own send-once-then-simulate
