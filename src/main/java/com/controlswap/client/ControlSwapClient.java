@@ -1,5 +1,6 @@
 package com.controlswap.client;
 
+import com.controlswap.client.debug.ClientJitterDebug;
 import com.controlswap.client.mixin.LivingEntityUseAccessor;
 import com.controlswap.client.mixin.LocalPlayerJumpAccessor;
 import com.controlswap.mixin.LivingEntityTickerAccessor;
@@ -47,8 +48,17 @@ public class ControlSwapClient implements ClientModInitializer {
     public void onInitializeClient() {
         ClientConfig.load();
 
-        ClientPlayNetworking.registerGlobalReceiver(SpectatorHudPayload.TYPE,
-                (payload, context) -> context.client().execute(() -> SpectatorHudState.update(payload)));
+        ClientPlayNetworking.registerGlobalReceiver(SpectatorHudPayload.TYPE, (payload, context) -> {
+            // Debug build: stamp the arrival HERE, on the netty thread. context.client().execute()
+            // defers to the render loop, so a timestamp taken inside the lambda below would measure
+            // the client's own scheduling rather than the network — and telling those two apart is
+            // the point of the trace.
+            ClientJitterDebug.onNetworkReceive(payload, System.nanoTime());
+            context.client().execute(() -> {
+                ClientJitterDebug.onApply(payload);
+                SpectatorHudState.update(payload);
+            });
+        });
 
         ClientPlayNetworking.registerGlobalReceiver(BossFacesPayload.TYPE,
                 (payload, context) -> context.client().execute(() -> BossFacesState.update(payload)));
@@ -65,7 +75,10 @@ public class ControlSwapClient implements ClientModInitializer {
         // see TeamHints. Cleared on disconnect so one world's teams don't leak into the next.
         ClientPlayNetworking.registerGlobalReceiver(TeamHintsPayload.TYPE,
                 (payload, context) -> TeamHints.update(payload.teams(), payload.members()));
-        ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> TeamHints.clear());
+        ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> {
+            TeamHints.clear();
+            ClientJitterDebug.onDisconnect(); // debug build: close an in-flight capture
+        });
 
         // The death message for a body whose driver is on the respawn screen — the text for the
         // spectator death screen opened in updateDeathScreen. Resent while the body is dead, so a
@@ -127,6 +140,9 @@ public class ControlSwapClient implements ClientModInitializer {
             csLookDriverId = driverId;
         }
         SpectatorHudState.advanceDriverView();
+        // Debug build: one trace row per tick, taken here so the eased values in it are exactly the
+        // ones this tick will render with.
+        ClientJitterDebug.onClientTick(mc);
     }
 
     private static boolean wasSpectating;
@@ -345,6 +361,13 @@ public class ControlSwapClient implements ClientModInitializer {
             // are computed from the movement it produces; angles have no such constraint, since
             // nothing derives an animation from them and Camera.alignWithEntity reads yRotO/yRot
             // after the tick is over.)
+            // Debug build: read the entity's angles BEFORE overwriting them. They should still be
+            // exactly what we wrote last tick — anything else means the tracker, the interpolation
+            // handler or another mod is writing to the driver between our writes, which would fight
+            // us into a wobble no amount of easing could explain.
+            ClientJitterDebug.onRotWrite(driver.getYRot(), driver.getXRot(),
+                    SpectatorHudState.lookYaw(), SpectatorHudState.lookPitch());
+
             driver.setYRot(SpectatorHudState.lookYaw());
             driver.setXRot(SpectatorHudState.lookPitch());
             driver.setYHeadRot(SpectatorHudState.lookYaw()); // head with the view in third person

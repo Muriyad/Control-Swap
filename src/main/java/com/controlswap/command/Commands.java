@@ -1,6 +1,7 @@
 package com.controlswap.command;
 
 import com.controlswap.ControlSwapMod;
+import com.controlswap.debug.JitterDebug;
 import com.controlswap.game.Group;
 import com.controlswap.game.GroupManager;
 import com.controlswap.gui.OrderGui;
@@ -110,6 +111,16 @@ public class Commands {
                         // /controlswap treatTeamAsPlayer <true|false> — selectors resolve a team to its driver.
                         .then(argument("enabled", BoolArgumentType.bool())
                                 .executes(Commands::treatTeamAsPlayer)))
+                // DEBUG BUILD ONLY — the movement/look jitter tracer. `on` opens a fresh CSV on the
+                // server and flips the flag on the HUD payload, which starts every spectating client's
+                // half of the trace; `off` closes both and writes the summary to the logs. Meant to be
+                // run around a short reproduction, not left on.
+                .then(admin("debug")
+                        .executes(c -> msg(c, JitterDebug.status()))
+                        .then(literal("on").executes(c ->
+                                msg(c, JitterDebug.setEnabled(c.getSource().getServer(), true))))
+                        .then(literal("off").executes(c ->
+                                msg(c, JitterDebug.setEnabled(c.getSource().getServer(), false)))))
         );
     }
 

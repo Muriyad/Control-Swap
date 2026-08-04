@@ -1,6 +1,7 @@
 package com.controlswap.client.mixin;
 
 import com.controlswap.client.SpectatorHudState;
+import com.controlswap.client.debug.ClientJitterDebug;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.player.RemotePlayer;
 import org.spongepowered.asm.mixin.Mixin;
@@ -55,6 +56,12 @@ public abstract class RemotePlayerBodyMixin {
         double x = SpectatorHudState.bodyX();
         double y = SpectatorHudState.bodyY();
         double z = SpectatorHudState.bodyZ();
+        // Debug build: the entity's position at this point should still be exactly what we wrote a
+        // tick ago (setOldPosAndRot has run, nothing else has). Any difference is another writer —
+        // and whether the interpolation handler re-armed itself since the last cancel is worth
+        // knowing on its own, so record that too. See ClientJitterDebug.
+        ClientJitterDebug.onBodyWrite(self.getX(), self.getY(), self.getZ(), x, y, z,
+                self.getInterpolation().hasActiveInterpolation());
         self.getInterpolation().cancel();
         self.setPos(x, y, z);
     }

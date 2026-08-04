@@ -55,6 +55,15 @@ import net.minecraft.resources.Identifier;
  * <p>{@code portalIntensity} is the nether-portal overlay ramp (0..1), rebuilt server-side for the
  * same reason as {@code handsBusy}: {@code LocalPlayer.portalEffectIntensity} is computed on the
  * driver's own client from its own portal collision and never leaves it.</p>
+ *
+ * <p><b>Debug build.</b> The last three fields exist only for the jitter tracer
+ * ({@code com.controlswap.debug.JitterDebug} / {@code com.controlswap.client.debug.ClientJitterDebug}).
+ * {@code serverTick} is the server's own tick counter, so the client can tell a payload it never
+ * received from one it received late; {@code serverNanos} is {@code System.nanoTime()} at the moment
+ * the packet was built — an arbitrary epoch, but both instances run on the same machine and the same
+ * clock source, so the <em>variation</em> in (arrival − send) is a true one-way delay jitter reading.
+ * {@code debug} is the server-side tracer's on/off switch, pushed so the client starts and stops
+ * tracing with {@code /controlswap debug}.</p>
  */
 public record SpectatorHudPayload(
         float health, float maxHealth, float absorption,
@@ -63,7 +72,8 @@ public record SpectatorHudPayload(
         float jumpScale, boolean blind, int gameMode,
         float yRot, float xRot,
         double x, double y, double z,
-        boolean handsBusy, int sleepTicks, boolean dead, float portalIntensity
+        boolean handsBusy, int sleepTicks, boolean dead, float portalIntensity,
+        int serverTick, long serverNanos, boolean debug
 ) implements CustomPacketPayload {
 
     public static final Type<SpectatorHudPayload> TYPE =
@@ -97,6 +107,9 @@ public record SpectatorHudPayload(
         buf.writeVarInt(p.sleepTicks);
         buf.writeBoolean(p.dead);
         buf.writeFloat(p.portalIntensity);
+        buf.writeVarInt(p.serverTick);
+        buf.writeLong(p.serverNanos);
+        buf.writeBoolean(p.debug);
     }
 
     private static SpectatorHudPayload decode(RegistryFriendlyByteBuf buf) {
@@ -124,10 +137,13 @@ public record SpectatorHudPayload(
         int sleepTicks = buf.readVarInt();
         boolean dead = buf.readBoolean();
         float portalIntensity = buf.readFloat();
+        int serverTick = buf.readVarInt();
+        long serverNanos = buf.readLong();
+        boolean debug = buf.readBoolean();
         return new SpectatorHudPayload(health, maxHealth, absorption, food, saturation, exhaustion,
                 xpLevel, xpProgress, air, selectedSlot, attackTicker, itemSwapTicker,
                 jumpScale, blind, gameMode, yRot, xRot, x, y, z,
-                handsBusy, sleepTicks, dead, portalIntensity);
+                handsBusy, sleepTicks, dead, portalIntensity, serverTick, serverNanos, debug);
     }
 
     @Override

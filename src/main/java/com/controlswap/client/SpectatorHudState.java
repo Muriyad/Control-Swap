@@ -24,6 +24,7 @@ public final class SpectatorHudState {
     private static double renderX, renderY, renderZ;
     private static boolean primed;
     private static int arrivals;                   // payloads received since the last tick
+    private static int lastArrivals;               // debug build: what the last advance consumed
     private static int lagScore;
 
     // Walk speed, in blocks per tick, measured payload-to-payload rather than tick-to-tick — see
@@ -122,6 +123,7 @@ public final class SpectatorHudState {
     public static void advanceDriverView() {
         if (arrivals == 0) lagScore = Math.min(LAG_MAX, lagScore + 1);
         else lagScore = Math.max(0, lagScore - 1);
+        lastArrivals = arrivals; // debug build only
         arrivals = 0;
 
         if (!primed || lagScore == 0) {
@@ -153,6 +155,36 @@ public final class SpectatorHudState {
         arrivals = 0;
         walkSpeed = 0.0;
         haveLastPayload = false;
+    }
+
+    // --- Debug build: read-only windows onto the easing, for ClientJitterDebug -------------------
+    // The whole diagnosis hangs on being able to compare the newest value off the wire against what
+    // the easing actually rendered, so both sides of every pair are exposed. Nothing writes here.
+
+    /** How many payloads the most recent {@link #advanceDriverView()} had to work with. */
+    public static int debugArrivals() {
+        return lastArrivals;
+    }
+
+    /** The easing's lag score: 0 means it is assigning straight through (no smoothing at all). */
+    public static int debugLagScore() {
+        return lagScore;
+    }
+
+    public static float debugTargetYaw() {
+        return targetYaw;
+    }
+
+    public static float debugTargetPitch() {
+        return targetPitch;
+    }
+
+    public static double debugTargetX() {
+        return targetX;
+    }
+
+    public static double debugTargetZ() {
+        return targetZ;
     }
 
     /** True once a driver snapshot has been applied, i.e. the values below mean something. */

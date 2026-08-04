@@ -1,6 +1,7 @@
 package com.controlswap;
 
 import com.controlswap.command.Commands;
+import com.controlswap.debug.JitterDebug;
 import com.controlswap.game.GroupManager;
 import com.controlswap.net.BodyCooldownsPayload;
 import com.controlswap.net.BodySleepPayload;
@@ -53,6 +54,7 @@ public class ControlSwapMod implements ModInitializer {
 
         ServerLifecycleEvents.SERVER_STOPPING.register(server -> {
             if (manager != null) manager.onServerStopping(); // stop games, then persist the shared inventories
+            JitterDebug.close(); // debug build: flush an in-flight capture
         });
 
         ServerTickEvents.END_SERVER_TICK.register(server -> {

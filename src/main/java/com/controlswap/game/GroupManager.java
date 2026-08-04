@@ -1,5 +1,6 @@
 package com.controlswap.game;
 
+import com.controlswap.debug.JitterDebug;
 import com.controlswap.mixin.CooldownInstanceAccessor;
 import com.controlswap.mixin.ItemCooldownsAccessor;
 import com.controlswap.mixin.PlayerSleepAccessor;
@@ -487,6 +488,7 @@ public class GroupManager {
     // ------------------------------------------------------------------ main tick
     public void tick() {
         hudTick++;
+        JitterDebug.beginTick(server); // debug build: wall-clock regularity of the server tick
         syncTeamHints();
         for (Group g : groups.values()) {
             if (!g.running) continue;
@@ -542,11 +544,17 @@ public class GroupManager {
             if (respawning && (!g.driverWasDead || hudTick % 10 == 0)) sendDeathInfo(g, driver);
             g.driverWasDead = respawning;
 
+            // Debug build: sample the exact values sendHud is about to ship, plus how many movement
+            // packets the driver's client got in for this tick. Taken before enforce so the row is
+            // the same snapshot the payload carries.
+            JitterDebug.sample(hudTick, g, driver);
+
             enforce(g, driver);
             sendBodyCooldowns(g, driver);
             sendDriverSleep(g, driver);
             updateBossBar(g, driver, next, respawning, alone);
         }
+        JitterDebug.endTick();
     }
 
     /** Push the dead body's death message to every other member, for their spectator death screen. */
@@ -954,7 +962,11 @@ public class GroupManager {
                 // And the body position, for the same 2-tick reason. This runs at END_SERVER_TICK,
                 // after the entity ticks, so it's the authoritative post-tick position.
                 driver.getX(), driver.getY(), driver.getZ(),
-                rowingBoat(driver), driver.getSleepTimer(), !driver.isAlive(), g.portalIntensity);
+                rowingBoat(driver), driver.getSleepTimer(), !driver.isAlive(), g.portalIntensity,
+                // Debug build: sequence + send timestamp, so the spectator's client can separate a
+                // payload that never arrived from one that arrived late, and measure transit jitter
+                // (both instances share a machine, so nanoTime is the same clock on both sides).
+                hudTick, System.nanoTime(), JitterDebug.enabled());
         ServerPlayNetworking.send(spectator, payload);
     }
 

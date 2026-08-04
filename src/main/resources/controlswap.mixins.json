@@ -19,6 +19,7 @@
     "PlayerListMixin",
     "PlayerMixin",
     "PlayerSleepAccessor",
+    "ServerGamePacketListenerAccessor",
     "ServerGamePacketListenerMixin",
     "ServerPlayerGameModeAccessor",
     "ServerPlayerGameModeMixin",
