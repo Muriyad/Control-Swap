@@ -6,7 +6,7 @@ and you get "2 teams of 3 controlling 2 characters." The non-driving members are
 camera-locked spectators; the live driver is the body, and the body's full state
 is carried across each handoff.
 
-Works with **vanilla clients** — only the server needs the mod.
+Both the server and clients need the mod.
 
 ## Features
 
