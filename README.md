@@ -111,7 +111,6 @@ Team names and colors tab-complete (autofill) as you type.
 /controlswap stop  [team]
 /controlswap period [team] <ticks>        # turn length for one team, or (no team) all teams + default
 /controlswap blindness [team] <on|off>    # spectator blindness for one team, or all teams + default
-/controlswap status
 ```
 
 Example — two teams of three:

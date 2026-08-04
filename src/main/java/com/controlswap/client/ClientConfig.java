@@ -11,13 +11,12 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 
 /**
- * Per-player client settings, in {@code config/controlswap-client.json}.
+ * Backing store for the "Control Swap" volume slider, in {@code config/controlswap-client.json}.
  *
- * <p>These are deliberately CLIENT-side and not part of the server's {@code controlswap.json}: a
- * countdown beep is a personal accessibility/preference thing, so two players on the same team should
- * be able to disagree. The {@code /controlswap countdown} command exists for players without ModMenu
- * and works by asking this client to change the value (see {@code CountdownSettingPayload}) rather
- * than by keeping a second copy server-side — one source of truth.</p>
+ * <p>Client-side and not part of the server's {@code controlswap.json}: how loud the swap countdown is
+ * (including silent) is a personal preference, so two players on the same team can disagree. It needs a
+ * file of its own because the slider is not a real {@link net.minecraft.sounds.SoundSource} — that's a
+ * plain enum rather than a registry — so vanilla's {@code options.txt} has nowhere to put it.</p>
  */
 @Environment(EnvType.CLIENT)
 public final class ClientConfig {
@@ -26,13 +25,9 @@ public final class ClientConfig {
 
     /** The serialized shape. Boxed so a key missing from an older file keeps the default below. */
     private static class Data {
-        Boolean swapOnCountdown;
-        Boolean swapOffCountdown;
         Double volume;
     }
 
-    private static boolean swapOnCountdown = true;
-    private static boolean swapOffCountdown = true;
     private static double volume = 1.0;
 
     private static Path file() {
@@ -45,8 +40,6 @@ public final class ClientConfig {
         try {
             Data d = GSON.fromJson(Files.readString(path), Data.class);
             if (d == null) return;
-            if (d.swapOnCountdown != null) swapOnCountdown = d.swapOnCountdown;
-            if (d.swapOffCountdown != null) swapOffCountdown = d.swapOffCountdown;
             if (d.volume != null) volume = Math.clamp(d.volume, 0.0, 1.0);
         } catch (Exception e) {
             ControlSwapMod.LOGGER.error("Failed to load controlswap-client.json", e);
@@ -55,8 +48,6 @@ public final class ClientConfig {
 
     public static void save() {
         Data d = new Data();
-        d.swapOnCountdown = swapOnCountdown;
-        d.swapOffCountdown = swapOffCountdown;
         d.volume = volume;
         try {
             Path path = file();
@@ -67,27 +58,9 @@ public final class ClientConfig {
         }
     }
 
-    public static boolean swapOnCountdown() {
-        return swapOnCountdown;
-    }
-
-    public static boolean swapOffCountdown() {
-        return swapOffCountdown;
-    }
-
-    /** The "Control Swap" slider in the vanilla audio options, 0..1. */
+    /** The "Control Swap" slider in the vanilla audio options, 0..1. Zero silences the countdown. */
     public static double volume() {
         return volume;
-    }
-
-    public static void setSwapOnCountdown(boolean value) {
-        swapOnCountdown = value;
-        save();
-    }
-
-    public static void setSwapOffCountdown(boolean value) {
-        swapOffCountdown = value;
-        save();
     }
 
     public static void setVolume(double value) {

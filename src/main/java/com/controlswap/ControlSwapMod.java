@@ -5,7 +5,6 @@ import com.controlswap.game.GroupManager;
 import com.controlswap.net.BodyCooldownsPayload;
 import com.controlswap.net.BodySleepPayload;
 import com.controlswap.net.BossFacesPayload;
-import com.controlswap.net.CountdownSettingPayload;
 import com.controlswap.net.DriverDeathPayload;
 import com.controlswap.net.SpectatorHudPayload;
 import com.controlswap.net.SwapCountdownPayload;
@@ -39,9 +38,8 @@ public class ControlSwapMod implements ModInitializer {
         PayloadTypeRegistry.clientboundPlay().register(BodyCooldownsPayload.TYPE, BodyCooldownsPayload.CODEC);
         // Command autofill is built client-side, so the names treatTeamAsPlayer hides must be pushed.
         PayloadTypeRegistry.clientboundPlay().register(TeamHintsPayload.TYPE, TeamHintsPayload.CODEC);
-        // Pre-swap countdown beeps, and the command's remote-control of the client's countdown toggles.
+        // Pre-swap countdown beeps.
         PayloadTypeRegistry.clientboundPlay().register(SwapCountdownPayload.TYPE, SwapCountdownPayload.CODEC);
-        PayloadTypeRegistry.clientboundPlay().register(CountdownSettingPayload.TYPE, CountdownSettingPayload.CODEC);
         // The death message behind the spectator death screen (the dead/not-dead state itself rides
         // on the per-tick HUD payload).
         PayloadTypeRegistry.clientboundPlay().register(DriverDeathPayload.TYPE, DriverDeathPayload.CODEC);

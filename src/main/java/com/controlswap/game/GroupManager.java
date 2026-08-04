@@ -6,7 +6,6 @@ import com.controlswap.mixin.PlayerSleepAccessor;
 import com.controlswap.net.BodyCooldownsPayload;
 import com.controlswap.net.BodySleepPayload;
 import com.controlswap.net.BossFacesPayload;
-import com.controlswap.net.CountdownSettingPayload;
 import com.controlswap.net.DriverDeathPayload;
 import com.controlswap.net.SwapCountdownPayload;
 import com.controlswap.net.TeamHintsPayload;
@@ -118,10 +117,6 @@ public class GroupManager {
         return groups.get(name.toLowerCase(Locale.ROOT));
     }
 
-    public int defaultPeriodTicks() {
-        return defaultPeriodTicks;
-    }
-
     /** Set the default and apply it to every group (the no-team-name command form). */
     public void setPeriodTicks(int ticks) {
         defaultPeriodTicks = Math.max(20, ticks);
@@ -133,10 +128,6 @@ public class GroupManager {
     public void setPeriodTicks(Group g, int ticks) {
         g.periodTicks = Math.max(20, ticks);
         save();
-    }
-
-    public boolean defaultBlindness() {
-        return defaultBlindness;
     }
 
     /** Set the default and apply it to every group (the no-team-name command form). */
@@ -1114,8 +1105,8 @@ public class GroupManager {
         // countdown so it also fires for a swap that had no countdown (driver logged off / benched)
         // and, more importantly, so it marks the moment control ACTUALLY moved rather than a
         // predicted one — 'next' above is only a forecast until this point.
-        if (old != null && old != next) ServerPlayNetworking.send(old, new SwapCountdownPayload(false, 0));
-        ServerPlayNetworking.send(next, new SwapCountdownPayload(true, 0));
+        if (old != null && old != next) ServerPlayNetworking.send(old, new SwapCountdownPayload(0));
+        ServerPlayNetworking.send(next, new SwapCountdownPayload(0));
     }
 
     /**
@@ -1644,13 +1635,8 @@ public class GroupManager {
         if (g.timer % 20 != 0 || g.timer > COUNTDOWN_SECONDS * 20) return;
 
         int secondsLeft = g.timer / 20;
-        ServerPlayNetworking.send(driver, new SwapCountdownPayload(false, secondsLeft));
-        ServerPlayNetworking.send(next, new SwapCountdownPayload(true, secondsLeft));
-    }
-
-    /** {@code /controlswap countdown[s]} — ask the running player's client to change its own setting. */
-    public void setCountdown(ServerPlayer p, CountdownSettingPayload.Which which, boolean value) {
-        ServerPlayNetworking.send(p, new CountdownSettingPayload(which, value));
+        ServerPlayNetworking.send(driver, new SwapCountdownPayload(secondsLeft));
+        ServerPlayNetworking.send(next, new SwapCountdownPayload(secondsLeft));
     }
 
     // Signature of the last autofill picture pushed to clients; null forces a resend (fresh client).

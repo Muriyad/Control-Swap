@@ -12,22 +12,11 @@ base {
     archivesName = project.archives_base_name
 }
 
-repositories {
-    // ModMenu, for the config-screen entrypoint only.
-    maven {
-        name = 'Terraformers'
-        url = 'https://maven.terraformersmc.com/releases'
-    }
-}
-
 dependencies {
     minecraft "com.mojang:minecraft:${project.minecraft_version}"
     // No mappings line and plain implementation (not modImplementation): nothing is remapped.
     implementation "net.fabricmc:fabric-loader:${project.loader_version}"
     implementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
-    // compileOnly: we implement ModMenuApi but never ship or require it — without ModMenu installed
-    // the entrypoint is simply never loaded, and the in-game command covers the same settings.
-    compileOnly "com.terraformersmc:modmenu:${project.modmenu_version}"
 }
 
 processResources {

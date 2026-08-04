@@ -7,7 +7,6 @@ import com.controlswap.mixin.PlayerSleepAccessor;
 import com.controlswap.net.BodyCooldownsPayload;
 import com.controlswap.net.BodySleepPayload;
 import com.controlswap.net.BossFacesPayload;
-import com.controlswap.net.CountdownSettingPayload;
 import com.controlswap.net.DriverDeathPayload;
 import com.controlswap.net.SpectatorHudPayload;
 import com.controlswap.net.SwapCountdownPayload;
@@ -83,22 +82,11 @@ public class ControlSwapClient implements ClientModInitializer {
                     if (lp != null) ((PlayerSleepAccessor) lp).controlswap$setSleepCounter(payload.ticks());
                 }));
 
-        // One beep of the pre-swap countdown. Whether it plays is decided HERE, not server-side:
-        // the toggles are personal client settings (ModMenu / ClientConfig), so the server sends the
-        // beep to the two players involved and lets each one's config have the final say.
+        // One beep of the pre-swap countdown. How loud it is — including silent — is decided HERE, not
+        // server-side: the "Control Swap" slider in the vanilla audio options is a personal setting, so
+        // the server just sends the beep to the two players involved.
         ClientPlayNetworking.registerGlobalReceiver(SwapCountdownPayload.TYPE,
                 (payload, context) -> context.client().execute(() -> ControlSwapOptions.playCountdown(payload)));
-
-        // /controlswap countdown — the command's way of editing this client's config for players who
-        // don't have ModMenu. The chat reply comes from the server; this just applies the value.
-        ClientPlayNetworking.registerGlobalReceiver(CountdownSettingPayload.TYPE,
-                (payload, context) -> context.client().execute(() -> {
-                    if (payload.which() == CountdownSettingPayload.Which.SWAP_ON) {
-                        ClientConfig.setSwapOnCountdown(payload.value());
-                    } else {
-                        ClientConfig.setSwapOffCountdown(payload.value());
-                    }
-                }));
 
         // (Spectator blindness is rendered as real distance fog via FogRendererMixin, gated on
         // the `blind` flag in the HUD payload — see SpectatorHudState.blindActive().)

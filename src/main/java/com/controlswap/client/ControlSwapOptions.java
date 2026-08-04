@@ -15,11 +15,9 @@ import net.minecraft.resources.Identifier;
 import net.minecraft.sounds.SoundSource;
 
 /**
- * The three client settings as vanilla {@link OptionInstance}s, plus the countdown playback itself.
- *
- * <p>Built here rather than in the screens so the volume slider is one object shared by both places it
- * appears: appended to the vanilla audio options (SoundOptionsScreenMixin) and shown on the ModMenu
- * config screen.</p>
+ * The "Control Swap" volume slider as a vanilla {@link OptionInstance}, plus the countdown playback
+ * itself. The slider is the mod's only client setting: sliding it to zero is how a player turns the
+ * pre-swap countdown off.
  */
 @Environment(EnvType.CLIENT)
 public final class ControlSwapOptions {
@@ -48,9 +46,8 @@ public final class ControlSwapOptions {
     private static final float PITCH_SWAP = 1.5f;
 
     public static void playCountdown(SwapCountdownPayload payload) {
-        if (payload.swapOn() ? !ClientConfig.swapOnCountdown() : !ClientConfig.swapOffCountdown()) return;
         float volume = (float) ClientConfig.volume();
-        if (volume <= 0.0f) return;
+        if (volume <= 0.0f) return; // slider at zero is how the countdown is turned off
 
         float pitch = payload.secondsLeft() <= 0 ? PITCH_SWAP : PITCH_COUNT;
         // Replicates SimpleSoundInstance.forUI (non-attenuated, at the listener) but under MASTER.
@@ -69,16 +66,6 @@ public final class ControlSwapOptions {
                 OptionInstance.UnitDouble.INSTANCE,
                 ClientConfig.volume(),
                 ClientConfig::setVolume);
-    }
-
-    public static OptionInstance<Boolean> swapOnCountdown() {
-        return OptionInstance.createBoolean("options.controlswap.swapOnCountdown",
-                ClientConfig.swapOnCountdown(), ClientConfig::setSwapOnCountdown);
-    }
-
-    public static OptionInstance<Boolean> swapOffCountdown() {
-        return OptionInstance.createBoolean("options.controlswap.swapOffCountdown",
-                ClientConfig.swapOffCountdown(), ClientConfig::setSwapOffCountdown);
     }
 
     /**

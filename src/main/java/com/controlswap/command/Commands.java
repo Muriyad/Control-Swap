@@ -4,7 +4,6 @@ import com.controlswap.ControlSwapMod;
 import com.controlswap.game.Group;
 import com.controlswap.game.GroupManager;
 import com.controlswap.gui.OrderGui;
-import com.controlswap.net.CountdownSettingPayload;
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.arguments.BoolArgumentType;
 import com.mojang.brigadier.arguments.IntegerArgumentType;
@@ -42,12 +41,7 @@ public class Commands {
             SharedSuggestionProvider.suggest(
                     Stream.concat(Group.colorNames().stream(), Stream.of("pink")), b);
 
-    /**
-     * An admin subcommand: op level 2. The requirement sits on each branch rather than on the
-     * {@code controlswap} root because Brigadier ANDs a parent's requirement into every child, so a
-     * root-level gate would also lock out {@code countdown}/{@code countdowns} — those edit the
-     * caller's OWN client settings and are meant for everyone.
-     */
+    /** An admin subcommand: op level 2. Every {@code controlswap} subcommand is one. */
     private static LiteralArgumentBuilder<CommandSourceStack> admin(String name) {
         // COMMANDS_GAMEMASTER == op permission level 2.
         return literal(name).requires(s -> s.permissions().hasPermission(Permissions.COMMANDS_GAMEMASTER));
@@ -116,15 +110,6 @@ public class Commands {
                         // /controlswap treatTeamAsPlayer <true|false> — selectors resolve a team to its driver.
                         .then(argument("enabled", BoolArgumentType.bool())
                                 .executes(Commands::treatTeamAsPlayer)))
-                // /controlswap countdown <swapOn|swapOff> <bool> — fallback for players without ModMenu.
-                .then(literal("countdown")
-                        .then(literal("swapOn")
-                                .then(argument("enabled", BoolArgumentType.bool())
-                                        .executes(c -> countdown(c, CountdownSettingPayload.Which.SWAP_ON))))
-                        .then(literal("swapOff")
-                                .then(argument("enabled", BoolArgumentType.bool())
-                                        .executes(c -> countdown(c, CountdownSettingPayload.Which.SWAP_OFF)))))
-                .then(admin("status").executes(Commands::status))
         );
     }
 
@@ -245,40 +230,8 @@ public class Commands {
         return msg(c, "treatTeamAsPlayer: " + enabled);
     }
 
-    /**
-     * The countdown toggles are per-player CLIENT settings (that's what ModMenu edits), so this doesn't
-     * store anything server-side — it asks the caller's own client to change its config. The reply can
-     * still state the result because the command always names an explicit true/false: there's no toggle
-     * to resolve, so we already know the outcome without reading the client back.
-     */
-    private static int countdown(CommandContext<CommandSourceStack> c, CountdownSettingPayload.Which which)
-            throws CommandSyntaxException {
-        ServerPlayer p = c.getSource().getPlayerOrException(); // a personal setting needs a person
-        boolean enabled = BoolArgumentType.getBool(c, "enabled");
-        mgr().setCountdown(p, which, enabled);
-        String label = which == CountdownSettingPayload.Which.SWAP_ON ? "Swap on countdown" : "Swap off countdown";
-        return msg(c, label + " is now: " + enabled);
-    }
-
     private static int treatTeamAsPlayerQuery(CommandContext<CommandSourceStack> c) {
         return msg(c, "treatTeamAsPlayer is currently set to: " + mgr().treatTeamAsPlayer());
-    }
-
-    private static int status(CommandContext<CommandSourceStack> c) {
-        StringBuilder sb = new StringBuilder("Control Swap — defaults: period " + (mgr().defaultPeriodTicks() / 20)
-                + "s, blindness " + (mgr().defaultBlindness() ? "on" : "off")
-                + ", treatTeamAsPlayer " + (mgr().treatTeamAsPlayer() ? "on" : "off") + ":");
-        for (Group g : mgr().groups()) {
-            sb.append("\n - ").append(g.name)
-                    .append(" (").append(g.order.size()).append(" players) ")
-                    .append(g.running ? "RUNNING" : "stopped")
-                    .append(" — ").append(g.periodTicks / 20).append("s, blindness ")
-                    .append(g.spectatorBlindness ? "on" : "off");
-            List<String> benched = mgr().benchedNames(g);
-            if (!benched.isEmpty()) sb.append(", benched: ").append(String.join(", ", benched));
-        }
-        c.getSource().sendSuccess(() -> Component.literal(sb.toString()), false);
-        return 1;
     }
 
     private static int msg(CommandContext<CommandSourceStack> c, String text) {
