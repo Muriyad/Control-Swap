@@ -336,18 +336,24 @@ public class ControlSwapClient implements ClientModInitializer {
             // this payload, and a spectator sends nothing back (LocalPlayer.sendPosition is gated
             // on isControlledCamera(), false while the camera is the driver).
             //
-            // The angles come from SpectatorHudState's easing rather than straight off the payload:
-            // assigning the newest value each tick is right only while packets actually arrive one
-            // per tick, and jitters badly when they don't. See advanceDriverView.
+            // The angles come from SpectatorHudState's PLAYOUT rather than straight off the payload:
+            // assigning the newest value each tick is right only while packets land one per client
+            // tick, and they don't — the two 20 Hz clocks are independent, so an arrival sitting on
+            // the tick boundary alternates between no movement and double movement. See
+            // advanceDriverView. Gated on hasDriverView() because the playout needs two samples
+            // before it means anything, and writing an unprimed value would flick the camera to the
+            // previous driver's aim for a tick after every handoff.
             //
             // (The BODY position is applied elsewhere — RemotePlayerBodyMixin, at the head of the
             // driver entity's own tick. It has to land inside that tick because the walk animations
             // are computed from the movement it produces; angles have no such constraint, since
             // nothing derives an animation from them and Camera.alignWithEntity reads yRotO/yRot
             // after the tick is over.)
-            driver.setYRot(SpectatorHudState.lookYaw());
-            driver.setXRot(SpectatorHudState.lookPitch());
-            driver.setYHeadRot(SpectatorHudState.lookYaw()); // head with the view in third person
+            if (SpectatorHudState.hasDriverView()) {
+                driver.setYRot(SpectatorHudState.lookYaw());
+                driver.setXRot(SpectatorHudState.lookPitch());
+                driver.setYHeadRot(SpectatorHudState.lookYaw()); // head with the view in third person
+            }
 
             lp.snapTo(driver.getX(), driver.getY(), driver.getZ(), driver.getYRot(), driver.getXRot());
 

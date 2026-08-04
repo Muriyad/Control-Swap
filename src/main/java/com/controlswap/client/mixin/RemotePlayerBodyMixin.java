@@ -17,6 +17,12 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  * the entity that IS the spectator's camera it reads as soft, floaty movement. The exact position
  * rides the HUD payload every tick instead, so take it from there and skip the easing.</p>
  *
+ * <p>What arrives here is {@code SpectatorHudState}'s playout point, not the newest payload —
+ * payload arrivals and client ticks are independent 20 Hz clocks and mis-phase badly, so the samples
+ * are played back on our own clock a tick behind. See {@code SpectatorHudState#advanceDriverView}.
+ * The per-tick delta this produces is therefore steady, which matters because the walk animations
+ * are computed from it (below).</p>
+ *
  * <p><b>Why HEAD of {@code tick()} and not the END_CLIENT_TICK mirror where everything else
  * lives.</b> {@code ClientLevel.tickNonPassenger} calls {@code setOldPosAndRot()} immediately
  * before {@code tick()}, so at this point {@code xo/yo/zo} hold last tick's applied position and

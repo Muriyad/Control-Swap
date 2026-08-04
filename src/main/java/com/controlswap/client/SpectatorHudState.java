@@ -15,27 +15,44 @@ public final class SpectatorHudState {
     private static volatile SpectatorHudPayload latest;
     private static volatile long lastUpdateMs;
 
-    // --- Driver view easing (see advanceDriverView) --------------------------------------------
+    // --- Driver view playout (see advanceDriverView) --------------------------------------------
     // All main-thread only: payloads are handed over with client().execute(...), and the advance
     // runs from START_CLIENT_TICK.
-    private static float targetYaw, targetPitch;   // newest exact angles off the wire
-    private static float renderYaw, renderPitch;   // what actually gets written to the driver
-    private static double targetX, targetY, targetZ;
-    private static double renderX, renderY, renderZ;
-    private static boolean primed;
+
+    /**
+     * The last few samples off the wire. Only the two either side of the playout point are ever
+     * read, so this only has to outlast {@link #MAX_DELAY} plus room for a burst.
+     */
+    private static final int BUFFER = 8;
+    private static final float[] sampleYaw = new float[BUFFER];
+    private static final float[] samplePitch = new float[BUFFER];
+    private static final double[] sampleX = new double[BUFFER];
+    private static final double[] sampleY = new double[BUFFER];
+    private static final double[] sampleZ = new double[BUFFER];
+    private static final double[] sampleSpeed = new double[BUFFER];
+
+    /** Index of the newest sample, counting from the start of this spectating stint. */
+    private static long head = -1;
+    /** Where the camera sits on that same index line. Fractional — that is what makes it smooth. */
+    private static double playout;
+    /** Samples consumed per client tick, smoothed. Nominally 1.0; see the clock recovery below. */
+    private static double rate = 1.0;
     private static int arrivals;                   // payloads received since the last tick
-    private static int lagScore;
+    private static boolean primed;
 
-    // Walk speed, in blocks per tick, measured payload-to-payload rather than tick-to-tick — see
-    // driverSpeed().
-    private static double walkSpeed;
-    private static double lastPayloadX, lastPayloadZ;
-    private static boolean haveLastPayload;
+    private static float renderYaw, renderPitch;   // what actually gets written to the driver
+    private static double renderX, renderY, renderZ, renderSpeed;
 
-    /** How far behind we let the score climb, i.e. the longest eased recovery (ticks). */
-    private static final int LAG_MAX = 10;
-    /** Fraction of the remaining error closed per tick while catching up. */
-    private static final float LAG_ALPHA = 0.45f;
+    /** How far behind the newest sample the playout point is held, in server ticks. */
+    private static final double DELAY = 1.0;
+    /** Cap on the backlog, so a stall's catch-up can't sweep the camera through a whole turn. */
+    private static final double MAX_DELAY = 4.0;
+    /** Per-tick fraction of the delay error corrected — the position half of the clock recovery. */
+    private static final double CORRECTION = 0.05;
+    /** Smoothing on the rate estimate (~50 ticks), and the range it is allowed to reach. */
+    private static final double RATE_SMOOTHING = 0.02;
+    private static final double RATE_MIN = 0.75;   // a 15 TPS server
+    private static final double RATE_MAX = 1.25;   // a client running catch-up ticks
 
     private SpectatorHudState() {
     }
@@ -43,28 +60,34 @@ public final class SpectatorHudState {
     public static void update(SpectatorHudPayload p) {
         latest = p;
         lastUpdateMs = System.currentTimeMillis();
-        targetYaw = p.yRot();
-        targetPitch = p.xRot();
-        targetX = p.x();
-        targetY = p.y();
-        targetZ = p.z();
-        arrivals++;
 
-        // Walk speed for the animations. Measured between consecutive PAYLOADS, not between
-        // client ticks: the server emits exactly one per server tick, so this is the driver's
-        // true per-tick ground speed no matter how the packets bunch up in transit. Deriving it
-        // from the entity's own per-tick delta instead is what made the bob jitter — that delta
-        // is zero on a tick that received nothing and doubles on the tick that catches up. The
-        // stream is TCP, so no sample is ever skipped and no smoothing is needed on top.
-        if (haveLastPayload) {
-            double dx = p.x() - lastPayloadX;
-            double dz = p.z() - lastPayloadZ;
+        // Walk speed for the animations, measured between consecutive PAYLOADS rather than between
+        // client ticks: the server emits exactly one per server tick, so this is the driver's true
+        // per-tick ground speed no matter how the packets bunch up in transit. It is stored with
+        // the sample it belongs to, so the playout below hands the animations the speed from the
+        // same moment as the position they are animating — deriving it from the entity's own
+        // per-tick delta instead is what used to make the bob shudder.
+        double speed = 0.0;
+        if (head >= 0) {
+            int prev = slot(head);
+            double dx = p.x() - sampleX[prev];
+            double dz = p.z() - sampleZ[prev];
             double horiz = Math.sqrt(dx * dx + dz * dz);
-            walkSpeed = horiz < 1.0 ? horiz : 0.0; // a jump that big is a teleport, not a stride
+            speed = horiz < 1.0 ? horiz : 0.0; // a jump that big is a teleport, not a stride
         }
-        lastPayloadX = p.x();
-        lastPayloadZ = p.z();
-        haveLastPayload = true;
+
+        int i = slot(++head);
+        sampleYaw[i] = p.yRot();
+        samplePitch[i] = p.xRot();
+        sampleX[i] = p.x();
+        sampleY[i] = p.y();
+        sampleZ[i] = p.z();
+        sampleSpeed[i] = speed;
+        arrivals++;
+    }
+
+    private static int slot(long index) {
+        return (int) (index % BUFFER);
     }
 
     /** Returns the snapshot, or null if none has arrived recently (i.e. not spectating). */
@@ -90,87 +113,120 @@ public final class SpectatorHudState {
      * (see {@code RemotePlayerBodyMixin}), which is over before END_CLIENT_TICK runs, so advancing
      * at the end would hand that write a tick-stale value.
      *
-     * <p>The server emits one payload per server tick, but they do not <em>arrive</em> one per
-     * client tick: under lag they bunch up. A tick with no arrival re-wrote the same angle (camera
-     * frozen) and the following tick applied the whole accumulated delta at once (camera snapped) —
-     * freeze-freeze-<b>jump</b>. Vanilla never showed this because {@code InterpolationHandler}
-     * spreads every update over 3 ticks; writing the exact angle straight through took the
-     * precision and dropped the shock absorber with it.</p>
+     * <p><b>The problem this solves.</b> The server emits exactly one payload per server tick, and
+     * TCP delivers every one of them in order — but they do not <em>land</em> one per client tick.
+     * The client's tick boundary and the payload's arrival are two independent 20 Hz clocks, and
+     * when the arrival happens to fall <em>on</em> the boundary, a couple of milliseconds of jitter
+     * in either clock flips it from one side to the other. Writing the newest value straight onto
+     * the driver then renders a tick with no arrival as <b>no movement at all</b> and the next tick
+     * as <b>double</b> movement. Measured on a two-instance LAN setup: the joining client sat
+     * comfortably mid-tick and saw that on 1.8% of ticks, while the host's arrival sat on the
+     * boundary and saw 23% dead-stopped ticks and 23% doubled ones — a hard stutter about ten times
+     * a second, for the whole session. It is a phase offset, decided by luck at startup and stable
+     * for as long as the process lives; it is not lag, and no amount of "catch up when behind"
+     * helps, because the stream is never behind. (An earlier attempt did exactly that and, as the
+     * trace showed, contributed literally nothing: rendered jerk equalled target jerk to three
+     * decimals on every measurement window.)</p>
      *
-     * <p>So ease toward the newest angle instead of assigning it, with the easing switched off
-     * whenever the stream is actually healthy. {@code lagScore} rises on a tick that received
-     * nothing and decays on a tick that did, so:</p>
-     * <ul>
-     *   <li>steady stream → score pinned at 0 → {@code alpha == 1}, i.e. <b>exactly</b> the
-     *       assign-through behaviour, no added latency;</li>
-     *   <li>an isolated miss (client/server tick phases drifting past each other, which happens on
-     *       a perfectly good connection) → one eased tick, then straight back to 0;</li>
-     *   <li>a real stall → the score climbs while it lasts and decays one per recovered tick, so
-     *       the catch-up is spread over about as many ticks as were missed.</li>
-     * </ul>
+     * <p><b>The fix: play the stream out on our own clock.</b> Samples are buffered and the camera
+     * reads a <em>fractional</em> position on the sample-index line, held {@link #DELAY} sample
+     * behind the newest arrival and advanced once per client tick. Because the samples are one
+     * server tick apart by construction, sampling that line at a steady rate produces steady motion
+     * no matter when the packets actually turn up — a tick with no arrival still advances through
+     * the gap between the two samples it already holds, and a tick with two arrivals still advances
+     * by one. The cost is a fixed one-tick (50 ms) delay, which is what buys the tick of slack the
+     * phase error needs. Vanilla's {@code InterpolationHandler}, which this whole subsystem replaced
+     * for its 1.4° quantization, spends 3 ticks on the same job.</p>
      *
-     * <p>Holding also degrades nicely: with no fresh data the ease converges on the last known
-     * angle, so the camera glides to a stop rather than locking dead mid-turn.</p>
+     * <p><b>Clock recovery.</b> Two corrections keep the playout point where it belongs. The
+     * positional one pulls it back toward {@code head - DELAY} by {@link #CORRECTION} of the error
+     * each tick, absorbing ordinary drift. The rate one matters more than it looks: a proportional
+     * correction alone cannot cancel a <em>rate</em> mismatch, so a server ticking below 20 TPS
+     * would leave the playout point pinned against the newest sample and hand back the exact
+     * stutter this exists to remove. So the advance per tick is a smoothed estimate of samples
+     * actually received per tick, clamped to a sane band ({@link #RATE_MIN}…{@link #RATE_MAX}) so a
+     * stall can't drag it to zero.</p>
      *
-     * <p>Position rides the same score and the same alpha — it arrives in the same packets, so it
-     * stutters on exactly the same ticks — and easing it costs the walk animations nothing, since
-     * they read {@link #driverSpeed()} rather than the entity's per-tick delta. There is
-     * deliberately <b>no distance guard</b> on it: a real discontinuity (dimension change, a
-     * handoff) comes with a change of driver entity, which {@code resetDriverView} already snaps,
-     * and a healthy stream sits at {@code lagScore == 0} where the assignment is direct anyway.</p>
+     * <p>Both ends are clamped: never past the newest sample (that would be extrapolation — inventing
+     * a turn the driver never made), and never more than {@link #MAX_DELAY} behind, so recovering
+     * from a stall can't sweep the camera through everything that happened during it. Holding still
+     * degrades well: with nothing new arriving the playout point pins to the newest sample and the
+     * camera glides to a stop rather than locking dead mid-turn.</p>
+     *
+     * <p>Position and angles ride the same playout point — they arrive in the same packets, so they
+     * were mis-phased on exactly the same ticks. So does the walk speed the animations read
+     * ({@link #driverSpeed()}), which keeps the legs in step with the body they belong to.</p>
      */
     public static void advanceDriverView() {
-        if (arrivals == 0) lagScore = Math.min(LAG_MAX, lagScore + 1);
-        else lagScore = Math.max(0, lagScore - 1);
-        arrivals = 0;
+        if (head < 1) return; // need two samples before there is anything to interpolate between
 
-        if (!primed || lagScore == 0) {
-            renderYaw = targetYaw;
-            renderPitch = targetPitch;
-            renderX = targetX;
-            renderY = targetY;
-            renderZ = targetZ;
+        if (!primed) {
+            playout = head - DELAY;
             primed = true;
-            return;
+        } else {
+            // Rate first: how many samples a client tick is really worth. Converges on 1.0 for a
+            // healthy 20 TPS server (an alternating 0, 2, 0, 2 arrival pattern averages to exactly
+            // that) and on the true ratio for anything else.
+            rate = Mth.clamp(rate + (arrivals - rate) * RATE_SMOOTHING, RATE_MIN, RATE_MAX);
+            playout += rate;
+            playout += (head - DELAY - playout) * CORRECTION;
         }
-        renderYaw = Mth.rotLerp(LAG_ALPHA, renderYaw, targetYaw);
-        renderPitch = Mth.rotLerp(LAG_ALPHA, renderPitch, targetPitch);
-        renderX += (targetX - renderX) * LAG_ALPHA;
-        renderY += (targetY - renderY) * LAG_ALPHA;
-        renderZ += (targetZ - renderZ) * LAG_ALPHA;
+        arrivals = 0;
+        playout = Mth.clamp(playout, Math.max(0.0, head - MAX_DELAY), (double) head);
+
+        long index = (long) Math.floor(playout);
+        float alpha = (float) (playout - index);
+        boolean atHead = index >= head; // nothing newer to interpolate towards — hold
+        int a = slot(index);
+        int b = atHead ? a : slot(index + 1);
+
+        renderYaw = Mth.rotLerp(alpha, sampleYaw[a], sampleYaw[b]);
+        renderPitch = Mth.rotLerp(alpha, samplePitch[a], samplePitch[b]);
+        renderX = Mth.lerp(alpha, sampleX[a], sampleX[b]);
+        renderY = Mth.lerp(alpha, sampleY[a], sampleY[b]);
+        renderZ = Mth.lerp(alpha, sampleZ[a], sampleZ[b]);
+        // The motion being played out right now is the step INTO the sample ahead. Pinned at the
+        // newest sample there is no step, and the body on screen is genuinely standing still, so
+        // the limbs and the view bob should stop with it.
+        renderSpeed = atHead ? 0.0 : sampleSpeed[b];
     }
 
     /**
-     * Drop the eased angles so the next {@link #advanceDriverView()} snaps, and forget the walk
-     * speed's previous sample. For genuine discontinuities — a handoff to a different driver, a
-     * dimension change, the end of a spectating stint — where easing across the gap would sweep
-     * the camera through a turn that never happened, and where the first position delta of the
-     * new driver isn't a stride.
+     * Drop the buffered stream so the next {@link #advanceDriverView()} starts a fresh playout. For
+     * genuine discontinuities — a handoff to a different driver, a dimension change, the end of a
+     * spectating stint — where interpolating across the gap would sweep the camera through a turn
+     * that never happened, and where the first position delta of the new driver isn't a stride.
      */
     public static void resetDriverView() {
-        primed = false;
-        lagScore = 0;
+        head = -1;
+        playout = 0.0;
+        rate = 1.0;
         arrivals = 0;
-        walkSpeed = 0.0;
-        haveLastPayload = false;
+        primed = false;
+        renderSpeed = 0.0;
     }
 
-    /** True once a driver snapshot has been applied, i.e. the values below mean something. */
+    /**
+     * True once the playout has a sample either side of its read point, i.e. the values below mean
+     * something. False for the first tick or two of a stint (and after every {@link
+     * #resetDriverView()}), which is why the callers that write onto the driver entity are gated on
+     * it — writing an unprimed value would flick the camera to the previous driver's aim.
+     */
     public static boolean hasDriverView() {
         return primed;
     }
 
-    /** The driver's yaw for this tick, eased. Valid after {@link #advanceDriverView()}. */
+    /** The driver's yaw for this tick. Valid after {@link #advanceDriverView()}. */
     public static float lookYaw() {
         return renderYaw;
     }
 
-    /** The driver's pitch for this tick, eased. Valid after {@link #advanceDriverView()}. */
+    /** The driver's pitch for this tick. Valid after {@link #advanceDriverView()}. */
     public static float lookPitch() {
         return renderPitch;
     }
 
-    /** The driver's body position for this tick, eased. Valid after {@link #advanceDriverView()}. */
+    /** The driver's body position for this tick. Valid after {@link #advanceDriverView()}. */
     public static double bodyX() {
         return renderX;
     }
@@ -186,11 +242,12 @@ public final class SpectatorHudState {
     /**
      * The driver's horizontal ground speed in blocks per tick, as the walk animations want it —
      * the same quantity vanilla derives from an entity's own per-tick position delta, but measured
-     * between server payloads so packet bunching can't turn it into a stutter. Drives both limb
-     * swing ({@code LivingEntityWalkSpeedMixin}) and view bob ({@code AbstractClientPlayerBobMixin}).
+     * between server payloads so packet bunching can't turn it into a stutter, and taken from the
+     * playout point so it describes the same moment as the body position being rendered. Drives both
+     * limb swing ({@code LivingEntityWalkSpeedMixin}) and view bob ({@code AbstractClientPlayerBobMixin}).
      */
     public static double driverSpeed() {
-        return walkSpeed;
+        return renderSpeed;
     }
 
     /**
