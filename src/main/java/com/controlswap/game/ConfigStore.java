@@ -27,8 +27,8 @@ import java.util.UUID;
  *
  * We use a plain JSON file rather than the SavedData API because that API's
  * serialization shape changes frequently between Minecraft versions. The swap
- * period and spectator-darkness toggle live here too (26.1 removed the custom
- * game-rule registration API we would otherwise have used).
+ * period (team-wide and per-member) and spectator-darkness toggle live here too
+ * (26.1 removed the custom game-rule registration API we would otherwise have used).
  */
 public class ConfigStore {
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
@@ -40,6 +40,8 @@ public class ConfigStore {
         // fall back to the top-level defaults on load (migration).
         public Integer periodTicks;
         public Boolean spectatorBlindness;
+        // Per-member turn lengths (UUID string -> ticks). Null/absent in older configs.
+        public Map<String, Integer> memberPeriods = new LinkedHashMap<>();
         // The team's gamemode (what the driver plays in). Null in older configs -> SURVIVAL.
         public String gamemode;
         public List<String> order = new ArrayList<>();
@@ -98,6 +100,15 @@ public class ConfigStore {
                         } catch (IllegalArgumentException ignored) {
                         }
                     }
+                    if (gd.memberPeriods != null) {
+                        for (Map.Entry<String, Integer> e : gd.memberPeriods.entrySet()) {
+                            if (e.getValue() == null) continue;
+                            try {
+                                g.memberPeriods.put(UUID.fromString(e.getKey()), Math.max(20, e.getValue()));
+                            } catch (IllegalArgumentException ignored) {
+                            }
+                        }
+                    }
                     if (gd.benched != null) {
                         for (String s : gd.benched) {
                             try {
@@ -136,6 +147,9 @@ public class ConfigStore {
             gd.periodTicks = g.periodTicks;
             gd.spectatorBlindness = g.spectatorBlindness;
             gd.gamemode = g.gamemode.name().toLowerCase(Locale.ROOT);
+            for (Map.Entry<UUID, Integer> e : g.memberPeriods.entrySet()) {
+                gd.memberPeriods.put(e.getKey().toString(), e.getValue());
+            }
             for (UUID u : g.order) gd.order.add(u.toString());
             for (UUID u : g.benched) gd.benched.add(u.toString());
             data.groups.add(gd);

@@ -33,7 +33,9 @@ Both the server and clients need the mod.
   driver earns is mirrored onto the whole team, so it's announced once (with the team
   name) and the next driver never re-earns it after a swap.
 - **Per-team settings** — each team has its own:
-  - *Turn length* (`period`, default 600 ticks = 30s) — set globally or per team.
+  - *Turn length* (`period`, default 600 ticks = 30s) — set globally, per team, or per
+    player: give one member 5-second turns while the rest keep 30, and each turn runs
+    the length of whoever is holding the wheel.
   - *Spectator blindness* (`blindness`, default off) — a dark fog while spectating,
     toggled globally or per team.
 - **Shared team spawn point.** The team controls one body, so it shares one respawn
@@ -109,7 +111,10 @@ Team names and colors tab-complete (autofill) as you type.
 /controlswap order <team>                 # open the chest GUI to set rotation order
 /controlswap start [team]                 # start one group, or all
 /controlswap stop  [team]
-/controlswap period [team] <ticks>        # turn length for one team, or (no team) all teams + default
+/controlswap period                       # list the default, every team's period, and per-player ones
+/controlswap period <ticks>               # turn length for all teams + the default
+/controlswap period <team> <ticks>        # turn length for one team
+/controlswap period <team> <players> <ticks|reset>  # one player's own turn length
 /controlswap blindness [team] <on|off>    # spectator blindness for one team, or all teams + default
 ```
 
@@ -123,5 +128,6 @@ Example — two teams of three:
 /controlswap order red          # arrange the rotation, then close
 /controlswap order blue
 /controlswap period 400         # 20-second turns
+/controlswap period red Alice 100   # ...but Alice only drives for 5s at a time
 /controlswap start
 ```

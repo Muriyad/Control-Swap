@@ -207,8 +207,12 @@ public final class BodyStore {
         if (body.getBooleanOr("running", false)) {
             g.running = true;
             g.resuming = true;
+            // Who was driving isn't persisted, so the saved timer is sanity-checked against the
+            // LONGEST turn anyone on the team can get; GroupManager.resumeGame then narrows it to the
+            // period of whoever actually takes the wheel.
+            int cap = g.maxPeriodTicks();
             int timer = body.getIntOr("timer", g.periodTicks);
-            g.timer = (timer <= 0 || timer > g.periodTicks) ? g.periodTicks : timer;
+            g.timer = (timer <= 0 || timer > cap) ? g.periodTicks : timer;
             String vehicle = body.getStringOr("vehicle", "");
             if (!vehicle.isEmpty()) {
                 try {

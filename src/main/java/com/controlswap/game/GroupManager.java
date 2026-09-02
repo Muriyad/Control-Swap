@@ -78,7 +78,8 @@ public class GroupManager {
     private final Map<UUID, String> nameCache = new HashMap<>();
 
     // Defaults applied to newly-created groups and by the no-team-name command forms.
-    // Each running group uses its OWN Group.periodTicks / Group.spectatorBlindness.
+    // Each running group uses its OWN Group.periodTicks / Group.spectatorBlindness, and each
+    // member may further override the period for their own turns (Group.memberPeriods).
     private int defaultPeriodTicks = 600;
     private boolean defaultBlindness = false;
     // Adventure-map mode: when true, entity selectors (@a/@e/@p/@s/…) treat each running team as a
@@ -117,17 +118,56 @@ public class GroupManager {
         return groups.get(name.toLowerCase(Locale.ROOT));
     }
 
-    /** Set the default and apply it to every group (the no-team-name command form). */
+    /** The default turn length newly-created teams are seeded with. */
+    public int periodTicks() {
+        return defaultPeriodTicks;
+    }
+
+    /**
+     * Set the default and apply it to every group (the no-team-name command form).
+     * Per-member overrides are deliberately left alone — they're set one at a time and clearing them
+     * from here would silently undo that; {@link #clearPeriodTicks} is how they go away.
+     */
     public void setPeriodTicks(int ticks) {
         defaultPeriodTicks = Math.max(20, ticks);
-        for (Group g : groups.values()) g.periodTicks = defaultPeriodTicks;
+        for (Group g : groups.values()) {
+            g.periodTicks = defaultPeriodTicks;
+            clampTimer(g);
+        }
         save();
     }
 
-    /** Set one team's turn length. */
+    /** Set one team's turn length (members with their own period keep it). */
     public void setPeriodTicks(Group g, int ticks) {
         g.periodTicks = Math.max(20, ticks);
+        clampTimer(g);
         save();
+    }
+
+    /** Give one member their own turn length, overriding the team's. */
+    public void setPeriodTicks(Group g, UUID member, int ticks) {
+        g.memberPeriods.put(member, Math.max(20, ticks));
+        clampTimer(g);
+        save();
+    }
+
+    /** Drop one member's own turn length, putting them back on the team's. Returns false if they had none. */
+    public boolean clearPeriodTicks(Group g, UUID member) {
+        if (g.memberPeriods.remove(member) == null) return false;
+        clampTimer(g);
+        save();
+        return true;
+    }
+
+    /**
+     * Re-clamp a running team's live timer to the current driver's period, so a period LOWERED
+     * mid-turn takes effect on that turn instead of only on the next one. A raised period is left
+     * for the next handoff — stretching the turn already in progress would be a surprise.
+     */
+    private void clampTimer(Group g) {
+        if (!g.running) return;
+        int period = g.currentPeriod();
+        if (g.timer > period) g.timer = period;
     }
 
     /** Set the default and apply it to every group (the no-team-name command form). */
@@ -293,7 +333,10 @@ public class GroupManager {
     public boolean addPlayer(Group g, UUID player) {
         Group old = groupOf(player);
         if (old == g) return false; // already on this team
-        if (old != null) old.order.remove(player);
+        if (old != null) {
+            old.order.remove(player);
+            old.memberPeriods.remove(player); // their turn length belonged to that team
+        }
         g.order.add(player);
         save();
         // Color the player by their (new) team immediately — nametag/chat via the scoreboard team,
@@ -316,6 +359,7 @@ public class GroupManager {
         Group g = groupOf(player);
         if (g == null) return false;
         g.order.remove(player);
+        g.memberPeriods.remove(player); // no longer a member — their turn length goes with them
         save();
         ServerPlayer p = server.getPlayerList().getPlayer(player);
         if (p != null) unshareMember(p); // hand back their own inventory + ender chest
@@ -398,7 +442,7 @@ public class GroupManager {
             shareMember(g, p);      // point everyone at the shared body inventory
             g.bossBar.addPlayer(p);
         }
-        g.timer = g.periodTicks;
+        g.timer = g.periodFor(driver.getUUID()); // the first turn runs the starting driver's own length
         ensureScoreboardTeam(g); // now running: hide the body's nametag from its own spectators
         shareRespawn(g, driver); // unify the team on the starting driver's respawn point
         refreshTab(g);           // push team-colored names + team sort order to the tab list
@@ -444,6 +488,10 @@ public class GroupManager {
         g.paused = false;
         g.lastCooldownSig = -1L;
         g.currentIndex = Math.max(0, g.order.indexOf(driver.getUUID()));
+        // The restored timer was counting down SOMEONE's turn — who was driving isn't persisted, and
+        // the member taking the wheel now may have a shorter period of their own, so cap it at theirs.
+        int period = g.currentPeriod();
+        if (g.timer <= 0 || g.timer > period) g.timer = period;
         if (g.bodyItems == null || g.bodyMap == null) seedBody(g, driver); // no saved inventory — degrade to a fresh seed
         else if (g.bodyEnder == null) seedEnder(g, driver); // save predates ender sharing
         ensureShared(g, driver);
@@ -1018,7 +1066,7 @@ public class GroupManager {
                 broadcast(g, Component.literal("No active players: Controlswap paused.").withStyle(ChatFormatting.YELLOW));
                 g.paused = true;
             }
-            g.timer = g.periodTicks;
+            g.timer = g.currentPeriod(); // the driver doesn't change here — reset to THEIR period
             return;
         }
         g.paused = false; // an eligible driver is taking over — clear the paused edge
@@ -1097,7 +1145,7 @@ public class GroupManager {
         // at 0 — leaving the old high-water mark would read as "left the portal" and fade the overlay
         // back out while the body is still standing in it.
         g.lastPortalTime = 0;
-        g.timer = g.periodTicks;
+        g.timer = g.periodFor(next.getUUID()); // each turn runs the INCOMING driver's own length
         lockSpectators(g, next);
         if (aggro != null) transferAggro(aggro, old, next);
         claimTeamPets(g, next); // team pets follow the live body across the handoff
@@ -1706,8 +1754,10 @@ public class GroupManager {
                 .append(tail);
         g.bossBar.setName(t);
         g.bossBar.setVisible(true);
-        // Fill up over the period (empty at the start of a turn, full just before the swap).
-        float frac = g.periodTicks <= 0 ? 0f : (float) (g.periodTicks - g.timer) / g.periodTicks;
+        // Fill up over the period (empty at the start of a turn, full just before the swap). Against
+        // the CURRENT driver's period, so a member with a shorter turn still gets a full sweep.
+        int period = g.currentPeriod();
+        float frac = period <= 0 ? 0f : (float) (period - g.timer) / period;
         g.bossBar.setProgress(Math.max(0f, Math.min(1f, frac)));
 
         // Reconcile the bar's audience to EXACTLY this team's online members, so it is never

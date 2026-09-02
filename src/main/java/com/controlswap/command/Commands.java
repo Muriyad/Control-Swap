@@ -20,8 +20,11 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.permissions.Permissions;
 
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
+import java.util.Map;
+import java.util.UUID;
 import java.util.stream.Stream;
 
 import static net.minecraft.commands.Commands.argument;
@@ -89,13 +92,23 @@ public class Commands {
                         .then(argument("team", StringArgumentType.word()).suggests(TEAMS)
                                 .executes(Commands::stopOne)))
                 .then(admin("period")
+                        // /controlswap period  — lists the default, every team's period, and any
+                        // per-player overrides.
+                        .executes(Commands::periodList)
                         // /controlswap period <ticks>  — sets the default + every team.
                         .then(argument("ticks", IntegerArgumentType.integer(20))
                                 .executes(Commands::periodAll))
-                        // /controlswap period <name> <ticks>  — sets one team.
                         .then(argument("team", StringArgumentType.word()).suggests(TEAMS)
+                                // /controlswap period <team> <ticks>  — sets one team.
                                 .then(argument("ticks", IntegerArgumentType.integer(20))
-                                        .executes(Commands::periodOne))))
+                                        .executes(Commands::periodOne))
+                                // /controlswap period <team> <players> <ticks>  — one player's own
+                                // turn length, and 'reset' to put them back on the team's.
+                                .then(argument("players", EntityArgument.players())
+                                        .then(argument("ticks", IntegerArgumentType.integer(20))
+                                                .executes(Commands::periodPlayer))
+                                        .then(literal("reset")
+                                                .executes(Commands::periodPlayerReset)))))
                 .then(admin("blindness")
                         // /controlswap blindness <enabled>  — sets the default + every team.
                         .then(argument("enabled", BoolArgumentType.bool())
@@ -199,7 +212,10 @@ public class Commands {
     private static int periodAll(CommandContext<CommandSourceStack> c) {
         int ticks = IntegerArgumentType.getInteger(c, "ticks");
         mgr().setPeriodTicks(ticks);
-        return msg(c, "Swap period for all teams set to " + ticks + " ticks (" + (ticks / 20) + "s).");
+        int overrides = 0;
+        for (Group g : mgr().groups()) overrides += g.memberPeriods.size();
+        return msg(c, "Swap period for all teams set to " + describe(ticks) + "."
+                + (overrides > 0 ? " (" + overrides + " per-player override(s) still apply — see /controlswap period)" : ""));
     }
 
     private static int periodOne(CommandContext<CommandSourceStack> c) {
@@ -207,7 +223,66 @@ public class Commands {
         if (g == null) return msg(c, "No such group.");
         int ticks = IntegerArgumentType.getInteger(c, "ticks");
         mgr().setPeriodTicks(g, ticks);
-        return msg(c, "Swap period for '" + g.name + "' set to " + ticks + " ticks (" + (ticks / 20) + "s).");
+        return msg(c, "Swap period for '" + g.name + "' set to " + describe(ticks) + "."
+                + (g.memberPeriods.isEmpty() ? "" : " (" + g.memberPeriods.size()
+                        + " per-player override(s) still apply — see /controlswap period)"));
+    }
+
+    /** /controlswap period &lt;team&gt; &lt;players&gt; &lt;ticks&gt; — one member's own turn length. */
+    private static int periodPlayer(CommandContext<CommandSourceStack> c) throws CommandSyntaxException {
+        Group g = mgr().group(StringArgumentType.getString(c, "team"));
+        if (g == null) return msg(c, "No such group.");
+        int ticks = IntegerArgumentType.getInteger(c, "ticks");
+        Collection<ServerPlayer> players = EntityArgument.getPlayers(c, "players");
+        List<String> set = new ArrayList<>();
+        int skipped = 0;
+        for (ServerPlayer p : players) {
+            if (!g.order.contains(p.getUUID())) {
+                skipped++;
+                continue;
+            }
+            mgr().setPeriodTicks(g, p.getUUID(), ticks);
+            set.add(p.getGameProfile().name());
+        }
+        if (set.isEmpty()) return msg(c, "None of those players are on '" + g.name + "'.");
+        return msg(c, "Swap period for " + String.join(", ", set) + " on '" + g.name + "' set to "
+                + describe(ticks) + "." + (skipped > 0 ? " (" + skipped + " not on that team)" : ""));
+    }
+
+    /** /controlswap period &lt;team&gt; &lt;players&gt; reset — back to the team's period. */
+    private static int periodPlayerReset(CommandContext<CommandSourceStack> c) throws CommandSyntaxException {
+        Group g = mgr().group(StringArgumentType.getString(c, "team"));
+        if (g == null) return msg(c, "No such group.");
+        Collection<ServerPlayer> players = EntityArgument.getPlayers(c, "players");
+        List<String> cleared = new ArrayList<>();
+        for (ServerPlayer p : players) {
+            if (mgr().clearPeriodTicks(g, p.getUUID())) cleared.add(p.getGameProfile().name());
+        }
+        if (cleared.isEmpty()) return msg(c, "None of those players had their own swap period on '" + g.name + "'.");
+        return msg(c, String.join(", ", cleared) + " back on '" + g.name + "'s period of "
+                + describe(g.periodTicks) + ".");
+    }
+
+    /** /controlswap period — the default, each team's period, and every per-player override. */
+    private static int periodList(CommandContext<CommandSourceStack> c) {
+        StringBuilder sb = new StringBuilder("Swap periods (default for new teams: "
+                + describe(mgr().periodTicks()) + ")");
+        for (Group g : mgr().groups()) {
+            sb.append("\n - ").append(g.name).append(": ").append(describe(g.periodTicks));
+            for (Map.Entry<UUID, Integer> e : g.memberPeriods.entrySet()) {
+                sb.append("\n     ").append(mgr().nameOf(e.getKey())).append(": ").append(describe(e.getValue()));
+            }
+        }
+        if (mgr().groups().isEmpty()) sb.append("\n - no teams.");
+        final String out = sb.toString();
+        c.getSource().sendSuccess(() -> Component.literal(out).withStyle(ChatFormatting.GRAY), false);
+        return 1;
+    }
+
+    /** "100 ticks (5s)" — ticks are what the command takes, seconds are what players think in. */
+    private static String describe(int ticks) {
+        String secs = ticks % 20 == 0 ? String.valueOf(ticks / 20) : String.valueOf(ticks / 20f);
+        return ticks + " ticks (" + secs + "s)";
     }
 
     private static int blindnessAll(CommandContext<CommandSourceStack> c) {

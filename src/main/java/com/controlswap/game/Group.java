@@ -40,6 +40,11 @@ public class Group {
 
     // Per-team settings (seeded from the manager defaults when the group is created).
     public int periodTicks = 600;                       // this team's turn length
+    // Per-MEMBER turn lengths, in ticks: a member listed here drives for their own period instead of
+    // the team's (e.g. one player gets 5s while the rest get 30s). Absent = use periodTicks. The
+    // timer is seeded from the INCOMING driver's period at each handoff, so a turn always runs the
+    // length of whoever is holding the wheel. Persisted.
+    public final Map<UUID, Integer> memberPeriods = new HashMap<>();
     public boolean spectatorBlindness = false;          // this team's spectator-blindness toggle
     // The TEAM's gamemode — what the live driver plays in (non-drivers are always SPECTATOR while
     // running). When something external (/gamemode, an adventure map's command blocks) changes the
@@ -150,6 +155,24 @@ public class Group {
         if (order.isEmpty()) return null;
         if (currentIndex >= order.size()) currentIndex = 0;
         return order.get(currentIndex);
+    }
+
+    /** Turn length for one member: their own override if they have one, else the team's period. */
+    public int periodFor(UUID member) {
+        Integer own = member == null ? null : memberPeriods.get(member);
+        return own != null ? own : periodTicks;
+    }
+
+    /** Turn length of the CURRENT driver — the period {@link #timer} is counting down from. */
+    public int currentPeriod() {
+        return periodFor(currentDriver());
+    }
+
+    /** The longest turn any member of this team could get; the upper bound for a restored timer. */
+    public int maxPeriodTicks() {
+        int max = periodTicks;
+        for (int v : memberPeriods.values()) max = Math.max(max, v);
+        return max;
     }
 
     public UUID nextDriver() {
